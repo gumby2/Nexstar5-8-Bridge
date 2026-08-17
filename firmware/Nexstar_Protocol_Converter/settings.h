@@ -11,7 +11,6 @@ extern const char* WIFI_FILE;
 extern const bool ESP32_FORCE_AP_DEFAULTS;
 extern const bool ESP32_DISABLE_LITTLEFS_SETTINGS;
 extern const bool ESP32_BOOT_AP_ONLY;
-extern const bool ESP32_BOOT_DISABLE_BACKGROUND_POLLING;
 extern const bool ESP32_BOOT_WEB_ONLY;
 
 extern const uint8_t BRIDGE_MODE_WIFI_FULL;
@@ -33,6 +32,7 @@ extern bool staRuntimeDisabled;
 extern bool staConfigured;
 extern bool btLiteBootWebEnabled;
 extern String telnetPassword;
+extern bool telnetEnabled;
 
 extern bool ntpEnabled;
 extern char ntpServer1[64];
@@ -51,9 +51,9 @@ extern double safeAltMaxDeg;
 extern bool safeAltLimitEnabled;
 
 extern unsigned long pollIntervalMs;
-extern unsigned long idlePollIntervalMs;
+extern unsigned long pollTimeoutMs;
 extern unsigned long minClientPollIntervalMs;
-extern unsigned long gotoQueueTimeoutMs;
+extern unsigned long gotoTimeoutMs;
 extern unsigned long lastPersistentSaveMs;
 extern uint32_t persistentSaveCount;
 
@@ -71,7 +71,9 @@ struct PersistentSettings {
   double siteElevationMeters;
   int utcOffsetMinutes;
   unsigned long pollIntervalMs;
-  unsigned long idlePollIntervalMs;
+  // Reused legacy slot: old idle-poll settings were removed. Keeping the field
+  // preserves the LittleFS record layout while storing poll_timeout instead.
+  unsigned long legacyIdlePollIntervalMs;
   unsigned long minClientPollIntervalMs;
   bool siteValid;
 
@@ -94,7 +96,9 @@ struct PersistentSettings {
   double safeAltMinDeg;
   double safeAltMaxDeg;
   bool safeAltLimitEnabled;
-  unsigned long gotoQueueTimeoutMs;
+  // Legacy field name retained for LittleFS layout compatibility. It stores
+  // the unified goto_timeout value.
+  unsigned long legacyGotoQueueTimeoutMs;
 
   uint32_t checksum;
 };
@@ -122,4 +126,6 @@ bool saveBridgeMode(uint8_t mode);
 bool saveBluetoothLiteWebBootEnabled(bool enabled);
 bool saveBluetoothLitePollInterval(unsigned long ms);
 bool loadBluetoothLitePollInterval();
-bool saveGotoQueueTimeoutMs(unsigned long v);
+unsigned long sanitizePollTimeoutMs(unsigned long v);
+unsigned long sanitizeGotoTimeoutMs(unsigned long v);
+bool saveGotoTimeoutMs(unsigned long v);

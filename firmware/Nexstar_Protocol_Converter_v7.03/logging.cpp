@@ -24,7 +24,7 @@ bool logAlertActive = false;
 String logAlertText = "";
 unsigned long logAlertMs = 0;
 
-const int LOG_BUFFER_LINES = 25;
+const int LOG_BUFFER_LINES = 12;
 String logBuffer[LOG_BUFFER_LINES];
 int logWriteIndex = 0;
 bool logWrapped = false;

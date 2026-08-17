@@ -8,6 +8,7 @@ double numberToAngle(int16_t number);
 int16_t angleToNumber(double angleDeg);
 
 bool testInit();
+bool readRaDecTransaction(double &ra, double &dec);
 bool getRaDec(double &ra, double &dec, bool forcePoll = false);
 bool getAltAzFromMount(double &alt, double &az);
 bool getAltAz(double &alt, double &az, bool forceMountPoll = false);

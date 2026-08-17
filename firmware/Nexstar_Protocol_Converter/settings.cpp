@@ -39,6 +39,9 @@ bool staRuntimeDisabled = false;
 bool staConfigured = false;
 bool btLiteBootWebEnabled = true;
 String telnetPassword = "nexstar";
+// Telnet is an optional diagnostic service and is intentionally off for new
+// or previously-unseen settings. The Setup page can persistently enable it.
+bool telnetEnabled = false;
 
 bool ntpEnabled = true;
 char ntpServer1[64] = "pool.ntp.org";
@@ -57,19 +60,18 @@ double safeAltMaxDeg = 90.0;
 bool safeAltLimitEnabled = false;
 
 unsigned long pollIntervalMs = 2000;
-unsigned long idlePollIntervalMs = 8000;
+unsigned long pollTimeoutMs = 10000UL;
 unsigned long minClientPollIntervalMs = 1000;
-unsigned long gotoQueueTimeoutMs = 10000UL;
+unsigned long gotoTimeoutMs = 45000UL;
 unsigned long lastPersistentSaveMs = 0;
 uint32_t persistentSaveCount = 0;
 
 extern bool staConnected;
 extern unsigned long nextMountPollDueMs;
-extern unsigned long sanitizeGotoQueueTimeoutMs(unsigned long v);
-
 const uint32_t SETTINGS_MAGIC = 0x4E504333; // "NPC3"
-const uint16_t SETTINGS_VERSION = 5;
+const uint16_t SETTINGS_VERSION = 6;
 const char* SETTINGS_FILE = "/settings.bin";
+static const unsigned long POLL_TIMEOUT_UNLIMITED_SENTINEL = 0xFFFFFFFFUL;
 
 #if defined(ESP32)
 bool saveSettingsNVS() {
@@ -85,7 +87,9 @@ bool saveSettingsNVS() {
   prefs.putDouble("elev", siteElevationMeters);
   prefs.putInt("utcOff", utcOffsetMinutes);
   prefs.putUInt("pollMs", pollIntervalMs);
-  prefs.putUInt("idlePoll", idlePollIntervalMs);
+  prefs.putUInt("pollTimeout", pollTimeoutMs);
+  // Keep the old NVS key untouched for backward compatibility. It is no
+  // longer read or used because idle polling has been removed.
   prefs.putUInt("minPoll", minClientPollIntervalMs);
   prefs.putBool("siteValid", siteValid);
 
@@ -111,7 +115,11 @@ bool saveSettingsNVS() {
   prefs.putUShort("stell", STELLARIUM_PORT);
   prefs.putUShort("telnet", TELNET_PORT);
   prefs.putString("telPass", telnetPassword);
-  prefs.putUInt("gqTimeout", gotoQueueTimeoutMs);
+  prefs.putBool("telnetEn", telnetEnabled);
+  prefs.putUInt("gotoTimeout", gotoTimeoutMs);
+  // Keep the old key readable by older firmware while using one runtime
+  // GOTO timeout in this firmware.
+  prefs.putUInt("gqTimeout", gotoTimeoutMs);
 
   prefs.putDouble("decMin", safeDecMinDeg);
   prefs.putDouble("decMax", safeDecMaxDeg);
@@ -144,7 +152,7 @@ bool loadSettingsNVS() {
   siteElevationMeters = prefs.getDouble("elev", siteElevationMeters);
   utcOffsetMinutes = prefs.getInt("utcOff", utcOffsetMinutes);
   pollIntervalMs = prefs.getUInt("pollMs", pollIntervalMs);
-  idlePollIntervalMs = prefs.getUInt("idlePoll", idlePollIntervalMs);
+  pollTimeoutMs = prefs.getUInt("pollTimeout", pollTimeoutMs);
   minClientPollIntervalMs = prefs.getUInt("minPoll", minClientPollIntervalMs);
   siteValid = prefs.getBool("siteValid", siteValid);
 
@@ -179,9 +187,15 @@ bool loadSettingsNVS() {
   STELLARIUM_PORT = prefs.getUShort("stell", STELLARIUM_PORT);
   TELNET_PORT = prefs.getUShort("telnet", TELNET_PORT);
   telnetPassword = prefs.getString("telPass", telnetPassword);
+  telnetEnabled = prefs.getBool("telnetEn", false);
   if (TELNET_PORT < 1) TELNET_PORT = 23;
-  gotoQueueTimeoutMs = prefs.getUInt("gqTimeout", gotoQueueTimeoutMs);
-  if (gotoQueueTimeoutMs < 1000UL || gotoQueueTimeoutMs > 600000UL) gotoQueueTimeoutMs = 10000UL;
+  bool hasGotoTimeout = prefs.isKey("gotoTimeout");
+  gotoTimeoutMs = prefs.getUInt(hasGotoTimeout ? "gotoTimeout" : "gqTimeout", gotoTimeoutMs);
+  pollTimeoutMs = sanitizePollTimeoutMs(pollTimeoutMs);
+  gotoTimeoutMs = sanitizeGotoTimeoutMs(gotoTimeoutMs);
+  // Migrate the previous built-in 10-second default to the current 45-second
+  // GOTO request window. Explicitly chosen values outside 10 seconds remain.
+  if (!hasGotoTimeout && gotoTimeoutMs == 10000UL) gotoTimeoutMs = 45000UL;
 
   safeDecMinDeg = prefs.getDouble("decMin", safeDecMinDeg);
   safeDecMaxDeg = prefs.getDouble("decMax", safeDecMaxDeg);
@@ -245,7 +259,9 @@ bool savePersistentSettings() {
   s.siteElevationMeters = siteElevationMeters;
   s.utcOffsetMinutes = utcOffsetMinutes;
   s.pollIntervalMs = pollIntervalMs;
-  s.idlePollIntervalMs = idlePollIntervalMs;
+  // The legacy slot cannot represent a new poll_timeout=0 distinctly from an
+  // old record's unused zero idle-poll value, so use a reserved sentinel.
+  s.legacyIdlePollIntervalMs = pollTimeoutMs == 0 ? POLL_TIMEOUT_UNLIMITED_SENTINEL : pollTimeoutMs;
   s.minClientPollIntervalMs = minClientPollIntervalMs;
   s.siteValid = siteValid;
 
@@ -268,7 +284,7 @@ bool savePersistentSettings() {
   s.safeAltMinDeg = safeAltMinDeg;
   s.safeAltMaxDeg = safeAltMaxDeg;
   s.safeAltLimitEnabled = safeAltLimitEnabled;
-  s.gotoQueueTimeoutMs = gotoQueueTimeoutMs;
+  s.legacyGotoQueueTimeoutMs = gotoTimeoutMs;
 
   s.checksum = checksumSettings(&s);
 
@@ -320,6 +336,16 @@ bool savePersistentSettings() {
   lastPersistentSaveMs = millis();
   persistentSaveCount++;
 
+  // Keep the legacy settings record layout unchanged on ESP8266 while still
+  // persisting the optional Telnet service state.
+  File telnetFile = LittleFS.open("/telnet.cfg", "w");
+  if (telnetFile) {
+    telnetFile.print(telnetEnabled ? "1\n" : "0\n");
+    telnetFile.close();
+  } else {
+    LOG_SET_W("LittleFS Telnet setting save failed");
+  }
+
   LOG_SET_I("LittleFS settings saved/verified: lastSite lat=%.6f lon=%.6f elev=%.1f offset=%d poll=%lu throttle=%lu rates=%.3f/%.3f/%.3f/%.3f",
        siteLatitudeDeg, siteLongitudeDeg, siteElevationMeters, utcOffsetMinutes,
        pollIntervalMs, minClientPollIntervalMs,
@@ -355,10 +381,10 @@ bool loadPersistentSettings() {
     return false;
   }
 
-  if (s.magic != SETTINGS_MAGIC || s.version != SETTINGS_VERSION || s.size != sizeof(PersistentSettings)) {
-    LOG_SET_W("Persistent settings invalid header: magic=0x%08lX version=%u size=%u expectedMagic=0x%08lX expectedVersion=%u expectedSize=%u",
+  if (s.magic != SETTINGS_MAGIC || (s.version != 5 && s.version != SETTINGS_VERSION) || s.size != sizeof(PersistentSettings)) {
+    LOG_SET_W("Persistent settings invalid header: magic=0x%08lX version=%u size=%u supportedVersions=5/%u expectedSize=%u",
          (unsigned long)s.magic, (unsigned)s.version, (unsigned)s.size,
-         (unsigned long)SETTINGS_MAGIC, (unsigned)SETTINGS_VERSION, (unsigned)sizeof(PersistentSettings));
+         (unsigned)SETTINGS_VERSION, (unsigned)sizeof(PersistentSettings));
     return false;
   }
 
@@ -374,7 +400,15 @@ bool loadPersistentSettings() {
   siteElevationMeters = s.siteElevationMeters;
   utcOffsetMinutes = s.utcOffsetMinutes;
   pollIntervalMs = s.pollIntervalMs;
-  idlePollIntervalMs = s.idlePollIntervalMs;
+  // Version 5 used this slot for removed idle polling. Version 6 stores the
+  // new poll_timeout value and uses a sentinel for its valid zero value.
+  if (s.version < SETTINGS_VERSION) {
+    pollTimeoutMs = 10000UL;
+  } else if (s.legacyIdlePollIntervalMs == POLL_TIMEOUT_UNLIMITED_SENTINEL) {
+    pollTimeoutMs = 0;
+  } else {
+    pollTimeoutMs = s.legacyIdlePollIntervalMs;
+  }
   minClientPollIntervalMs = s.minClientPollIntervalMs;
   siteValid = s.siteValid;
   timeValid = false; // exact clock time is not retained through power-off
@@ -413,11 +447,27 @@ bool loadPersistentSettings() {
     safeAltMaxDeg = s.safeAltMaxDeg;
     safeAltLimitEnabled = s.safeAltLimitEnabled;
   }
-  if (s.gotoQueueTimeoutMs >= 1000UL && s.gotoQueueTimeoutMs <= 600000UL) gotoQueueTimeoutMs = s.gotoQueueTimeoutMs;
+  if (s.legacyGotoQueueTimeoutMs >= 1000UL && s.legacyGotoQueueTimeoutMs <= 600000UL) gotoTimeoutMs = s.legacyGotoQueueTimeoutMs;
+  pollTimeoutMs = sanitizePollTimeoutMs(pollTimeoutMs);
+  gotoTimeoutMs = sanitizeGotoTimeoutMs(gotoTimeoutMs);
+  if (gotoTimeoutMs == 10000UL) gotoTimeoutMs = 45000UL;
 
   if (pollIntervalMs > 60000) pollIntervalMs = 5000;
-  if (idlePollIntervalMs > 60000) idlePollIntervalMs = 8000;
   if (minClientPollIntervalMs < 250 || minClientPollIntervalMs > 60000) minClientPollIntervalMs = 2000;
+
+  // Telnet is stored separately so the legacy LittleFS settings record layout
+  // remains compatible with existing ESP8266 deployments.
+  telnetEnabled = false;
+  const char* telnetFile = "/telnet.cfg";
+  if (LittleFS.exists(telnetFile)) {
+    File tf = LittleFS.open(telnetFile, "r");
+    if (tf) {
+      String value = tf.readString();
+      tf.close();
+      value.trim();
+      telnetEnabled = value == "1" || value.equalsIgnoreCase("true") || value.equalsIgnoreCase("on");
+    }
+  }
 
   currentLocationSource = siteValid ? "Saved" : "None";
   LOG_SET_I("LittleFS settings loaded: lastSite lat=%.6f lon=%.6f elev=%.1f offset=%d poll=%lu throttle=%lu rates=%.3f/%.3f/%.3f/%.3f",
@@ -431,6 +481,9 @@ bool loadPersistentSettings() {
 void clearPersistentSettings() {
   if (LittleFS.exists(SETTINGS_FILE)) {
     LittleFS.remove(SETTINGS_FILE);
+  }
+  if (LittleFS.exists("/telnet.cfg")) {
+    LittleFS.remove("/telnet.cfg");
   }
 
   siteLatitudeDeg = 0.0;
@@ -657,49 +710,28 @@ bool saveBluetoothLiteWebBootEnabled(bool enabled) {
 }
 
 bool saveBluetoothLitePollInterval(unsigned long ms) {
-#if defined(ESP32)
-  Preferences prefs;
-  if (!prefs.begin("nexstar", false)) {
-    LOG_SET_E("NVS save FAILED: btPollMs prefs.begin write");
-    return false;
-  }
-  prefs.putUInt("btPollMs", ms);
-  prefs.end();
-  LOG_SET_I("BT mount poll interval saved separately: %lu ms", ms);
-  return true;
-#else
-  // ESP8266/non-NVS fallback: runtime only, do not alter the Full WiFi poll setting file.
-  return true;
-#endif
-}
-
-bool loadBluetoothLitePollInterval() {
-#if defined(ESP32)
-  Preferences prefs;
-  if (!prefs.begin("nexstar", true)) {
-    LOG_SET_W("NVS load skipped: btPollMs prefs.begin read failed");
-    return false;
-  }
-  bool exists = prefs.isKey("btPollMs");
-  unsigned long v = prefs.getUInt("btPollMs", pollIntervalMs);
-  prefs.end();
-
-  if (!exists) {
-    LOG_SET_I("No separate BT mount poll interval saved; using current default %lu ms", pollIntervalMs);
-    return false;
-  }
-
-  if (v > 60000) v = 60000;
-  pollIntervalMs = v;
+  pollIntervalMs = ms > 60000UL ? 60000UL : ms;
   resetMountPollScheduler();
-  LOG_SET_I("BT mount poll interval loaded separately: %lu ms", pollIntervalMs);
-  return true;
-#else
+  LOG_SET_I("BT command delay saved in unified settings: %lu ms", pollIntervalMs);
+  return savePersistentSettings();
+}
+bool loadBluetoothLitePollInterval() {
+  // Separate BT command-delay persistence was removed. The normal settings
+  // load already supplies the same command_delay for every transport mode.
   return false;
-#endif
 }
 
-bool saveGotoQueueTimeoutMs(unsigned long v) {
-  gotoQueueTimeoutMs = sanitizeGotoQueueTimeoutMs(v);
+unsigned long sanitizePollTimeoutMs(unsigned long v) {
+  return v > 600000UL ? 600000UL : v;
+}
+
+unsigned long sanitizeGotoTimeoutMs(unsigned long v) {
+  if (v < 1000UL) v = 1000UL;
+  if (v > 600000UL) v = 600000UL;
+  return v;
+}
+
+bool saveGotoTimeoutMs(unsigned long v) {
+  gotoTimeoutMs = sanitizeGotoTimeoutMs(v);
   return savePersistentSettings();
 }

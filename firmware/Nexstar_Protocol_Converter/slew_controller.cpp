@@ -7,11 +7,229 @@
 #include "observer_time.h"
 #include "position_cache.h"
 #include "settings.h"
+#include "soft_alignment.h"
 
 bool asyncSlewPending = false;
 bool asyncSlewRunning = false;
 static unsigned long asyncSlewEarliestMs = 0;
 unsigned long lastGotoAcceptedMs = 0;
+
+// Forward-owned completion-watch state is declared before the asynchronous
+// command helpers because the helpers arm the watcher when the payload is
+// actually sent.
+static bool gotoCompletionWatchActive = false;
+static bool gotoCompletionVerifyPending = false;
+static bool gotoCompletionVerifyRequestIssued = false;
+static bool gotoCompletionVerificationReadAuthorized = false;
+static unsigned long gotoCompletionWatchStartMs = 0;
+static unsigned long gotoCompletionWatchLastLogMs = 0;
+static unsigned long gotoCompletionVerifyDueMs = 0;
+static uint32_t gotoCompletionIgnoredByteCount = 0;
+static uint32_t gotoCompletionFFByteCount = 0;
+static unsigned long gotoCompletionFirstIgnoredMs = 0;
+static unsigned long gotoCompletionLastIgnoredMs = 0;
+static bool gotoCompletionHadUnexpectedByte = false;
+static bool gotoCompletionHadUnexpectedFF = false;
+static double gotoCompletionTargetRA_deg = 0.0;
+static double gotoCompletionTargetDec_deg = 0.0;
+static bool gotoCompletionTargetAltAz = false;
+static double gotoCompletionTargetAlt_deg = 0.0;
+static double gotoCompletionTargetAz_deg = 0.0;
+static const uint8_t GOTO_COMPLETION_MAX_BYTES_PER_SERVICE = 16;
+static void clearLX200GotoUiState(const char* reason);
+
+uint32_t gotoUnexpectedByteTotal = 0;
+uint32_t gotoUnexpectedFFTotal = 0;
+uint32_t gotoUnexpectedByteCycles = 0;
+uint32_t gotoUnexpectedFFCycles = 0;
+unsigned long gotoLastUnexpectedByteMs = 0;
+
+// A GOTO command must not wait for the handshake in the caller.  The mount
+// remains single-command, but the handshake, payload spacing, and payload
+// transmission are advanced one phase at a time from serviceAsyncSlew().
+enum AsyncGotoCommandPhase : uint8_t {
+  ASYNC_GOTO_IDLE = 0,
+  ASYNC_GOTO_SEND_HANDSHAKE,
+  ASYNC_GOTO_WAIT_HANDSHAKE,
+  ASYNC_GOTO_SEND_COMMAND,
+  ASYNC_GOTO_SEND_PAYLOAD
+};
+
+static AsyncGotoCommandPhase asyncGotoCommandPhase = ASYNC_GOTO_IDLE;
+static bool asyncGotoCommandActive = false;
+static bool asyncGotoCommandAltAz = false;
+static double asyncGotoCommandRaDeg = 0.0;
+static double asyncGotoCommandDecDeg = 0.0;
+static double asyncGotoCommandAltDeg = 0.0;
+static double asyncGotoCommandAzDeg = 0.0;
+static unsigned long asyncGotoCommandDeadlineMs = 0;
+static unsigned long asyncGotoCommandNextActionMs = 0;
+static const char* asyncGotoCommandName = nullptr;
+
+static bool asyncGotoDue(unsigned long nowMs, unsigned long dueMs) {
+  return (long)(nowMs - dueMs) >= 0;
+}
+
+static bool asyncGotoDeadlineExpired(unsigned long nowMs) {
+  return asyncGotoCommandDeadlineMs != 0 &&
+         (long)(nowMs - asyncGotoCommandDeadlineMs) >= 0;
+}
+
+static double asyncSignedRaForMount(double raDeg) {
+  raDeg = normalizeRA(raDeg);
+  return raDeg > 180.0 ? 0.0 - (360.0 - raDeg) : raDeg;
+}
+
+static double asyncSignedAzForMount(double azDeg) {
+  azDeg = normalizeAz(azDeg);
+  return azDeg > 180.0 ? azDeg - 360.0 : azDeg;
+}
+
+static void asyncGotoStartCompletionWatch() {
+  unsigned long nowMs = millis();
+  gotoCompletionWatchActive = true;
+  gotoCompletionVerifyPending = false;
+  gotoCompletionVerifyRequestIssued = false;
+  gotoCompletionVerificationReadAuthorized = false;
+  gotoCompletionWatchStartMs = nowMs;
+  gotoCompletionWatchLastLogMs = 0;
+  gotoCompletionVerifyDueMs = 0;
+  gotoCompletionIgnoredByteCount = 0;
+  gotoCompletionFFByteCount = 0;
+  gotoCompletionFirstIgnoredMs = 0;
+  gotoCompletionLastIgnoredMs = 0;
+  gotoCompletionHadUnexpectedByte = false;
+  gotoCompletionHadUnexpectedFF = false;
+  gotoCompletionTargetAltAz = asyncGotoCommandAltAz;
+  if (asyncGotoCommandAltAz) {
+    gotoCompletionTargetAlt_deg = asyncGotoCommandAltDeg;
+    gotoCompletionTargetAz_deg = asyncGotoCommandAzDeg;
+  } else {
+    gotoCompletionTargetRA_deg = asyncGotoCommandRaDeg;
+    gotoCompletionTargetDec_deg = asyncGotoCommandDecDeg;
+  }
+}
+
+static bool startAsyncGotoCommand(bool altAz,
+                                   double first,
+                                   double second) {
+  if (asyncGotoCommandActive || mountBusy || asyncSlewRunning) return false;
+
+  asyncGotoCommandAltAz = altAz;
+  if (altAz) {
+    asyncGotoCommandAltDeg = clampAlt(first);
+    asyncGotoCommandAzDeg = normalizeAz(second);
+    asyncGotoCommandName = "queued Alt/Az GOTO";
+  } else {
+    asyncGotoCommandRaDeg = normalizeRA(first);
+    asyncGotoCommandDecDeg = second;
+    asyncGotoCommandName = "queued RA/Dec GOTO";
+  }
+
+  if (!beginMountCommand(asyncGotoCommandName)) return false;
+
+  asyncGotoCommandActive = true;
+  asyncGotoCommandPhase = ASYNC_GOTO_SEND_HANDSHAKE;
+  asyncGotoCommandDeadlineMs = pollTimeoutMs == 0 ? 0 : millis() + pollTimeoutMs;
+  asyncGotoCommandNextActionMs = millis() + COOLDOWN_MS;
+  mountTraceBegin();
+  mountTraceSetContext(MOUNT_TRACE_GOTO_HANDSHAKE);
+  asyncSlewRunning = true;
+  lastGotoCommandAccepted = false;
+  return true;
+}
+
+static void failAsyncGotoCommand(const char* reason) {
+  LOG_MOUNT_W("%s", reason ? reason : "asynchronous GOTO failed");
+  markMountFault(String(reason ? reason : "asynchronous GOTO failed"));
+  asyncGotoCommandActive = false;
+  asyncGotoCommandPhase = ASYNC_GOTO_IDLE;
+  asyncGotoCommandDeadlineMs = 0;
+  asyncGotoCommandNextActionMs = 0;
+  asyncSlewRunning = false;
+  lastGotoCommandAccepted = false;
+  endMountCommand(asyncGotoCommandName ? asyncGotoCommandName : "queued GOTO");
+  softAlignmentCancelPendingGoto();
+  clearLX200GotoUiState("queued GOTO failed before mount command acceptance");
+  scheduleNextMountCommand();
+}
+
+static void serviceAsyncGotoCommand() {
+  if (!asyncGotoCommandActive) return;
+
+  unsigned long nowMs = millis();
+  if (asyncGotoDeadlineExpired(nowMs)) {
+    failAsyncGotoCommand("queued GOTO poll timeout before mount command acceptance");
+    return;
+  }
+
+  if (asyncGotoCommandPhase == ASYNC_GOTO_SEND_HANDSHAKE) {
+    if (!asyncGotoDue(nowMs, asyncGotoCommandNextActionMs)) return;
+    mountTraceSetContext(MOUNT_TRACE_GOTO_HANDSHAKE);
+    discardMountInput(asyncGotoCommandName ? asyncGotoCommandName : "queued GOTO");
+    mountWriteByte('?');
+    asyncGotoCommandPhase = ASYNC_GOTO_WAIT_HANDSHAKE;
+    asyncGotoCommandNextActionMs = nowMs + AFTER_HANDSHAKE_TX_DELAY_MS;
+    return;
+  }
+
+  if (asyncGotoCommandPhase == ASYNC_GOTO_WAIT_HANDSHAKE) {
+    if (!asyncGotoDue(nowMs, asyncGotoCommandNextActionMs)) return;
+
+    uint8_t consumed = 0;
+    while (mountRawAvailable() && consumed++ < 16) {
+      uint8_t b = (uint8_t)mountReadRawByte();
+      printRxByte(b);
+      markMountResponse();
+      if (b == '#') {
+        mountTraceSetContext(MOUNT_TRACE_GOTO_COMMAND);
+        asyncGotoCommandPhase = ASYNC_GOTO_SEND_COMMAND;
+        asyncGotoCommandNextActionMs = millis() + COOLDOWN_MS;
+        return;
+      }
+      LOG_MOUNT_W("%s discarded stale handshake byte 0x%02X '%c'",
+                  asyncGotoCommandName ? asyncGotoCommandName : "queued GOTO",
+                  b,
+                  isPrintableByte(b) ? b : '.');
+    }
+    return;
+  }
+
+  if (asyncGotoCommandPhase == ASYNC_GOTO_SEND_COMMAND) {
+    if (!asyncGotoDue(nowMs, asyncGotoCommandNextActionMs)) return;
+    mountTraceSetContext(MOUNT_TRACE_GOTO_COMMAND);
+    mountWriteByte(asyncGotoCommandAltAz ? 'A' : 'R');
+    asyncGotoCommandPhase = ASYNC_GOTO_SEND_PAYLOAD;
+    asyncGotoCommandNextActionMs = nowMs + AFTER_COMMAND_TX_DELAY_MS + BEFORE_PAYLOAD_DELAY_MS;
+    return;
+  }
+
+  if (asyncGotoCommandPhase == ASYNC_GOTO_SEND_PAYLOAD) {
+    if (!asyncGotoDue(nowMs, asyncGotoCommandNextActionMs)) return;
+
+    mountTraceSetContext(MOUNT_TRACE_GOTO_PAYLOAD);
+
+    if (asyncGotoCommandAltAz) {
+      mountWriteBE16(angleToNumber(asyncSignedAzForMount(asyncGotoCommandAzDeg)));
+      mountWriteBE16(angleToNumber(asyncGotoCommandAltDeg));
+    } else {
+      mountWriteBE16(angleToNumber(asyncSignedRaForMount(asyncGotoCommandRaDeg)));
+      mountWriteBE16(angleToNumber(asyncGotoCommandDecDeg));
+    }
+
+    lastGotoCommandAccepted = true;
+    lastGotoAcceptedMs = millis();
+    asyncGotoStartCompletionWatch();
+    mountTraceSetContext(MOUNT_TRACE_GOTO_COMPLETION);
+    asyncGotoCommandActive = false;
+    asyncGotoCommandPhase = ASYNC_GOTO_IDLE;
+    asyncGotoCommandDeadlineMs = 0;
+    asyncGotoCommandNextActionMs = 0;
+    endMountCommand(asyncGotoCommandName ? asyncGotoCommandName : "queued GOTO");
+    LOG_MOUNT_I("%s payload sent; completion watcher now owns mount UART",
+                asyncGotoCommandName ? asyncGotoCommandName : "Queued GOTO");
+  }
+}
 
 QueuedGotoType queuedGotoType = QUEUED_GOTO_NONE;
 static double queuedGotoRA_deg = 0.0;
@@ -19,6 +237,7 @@ static double queuedGotoDec_deg = 0.0;
 static double queuedGotoAlt_deg = 0.0;
 static double queuedGotoAz_deg = 0.0;
 static uint8_t queuedGotoSource = LX_SRC_WIFI;
+static bool queuedGotoAlignmentTarget = true;
 unsigned long queuedGotoMs = 0;
 static unsigned long queuedGotoLastLogMs = 0;
 static const unsigned long GOTO_QUEUE_LOG_MS = 5000UL;
@@ -45,14 +264,7 @@ uint32_t lx200GotoUiStopRequests = 0;
 
 // Non-blocking SkySafari GOTO completion watcher.
 // Original NexStar GOTO is still single-command: after R payload is sent,
-// no E/Z mount query is allowed until final '@' arrives.
-static bool gotoCompletionWatchActive = false;
-static bool gotoCompletionVerifyPending = false;
-static unsigned long gotoCompletionWatchStartMs = 0;
-static unsigned long gotoCompletionWatchLastLogMs = 0;
-static unsigned long gotoCompletionVerifyDueMs = 0;
-static double gotoCompletionTargetRA_deg = 0.0;
-static double gotoCompletionTargetDec_deg = 0.0;
+// no E mount query is allowed until final '@' arrives.
 static const unsigned long GOTO_COMPLETION_WATCH_LOG_MS = 15000;
 static const unsigned long POST_GOTO_VERIFY_DELAY_MS = 750;
 const unsigned long BT_POST_GOTO_FAST_POLL_WINDOW_MS = 20000;
@@ -64,13 +276,18 @@ static double pendingRA_deg = 0.0;
 static double pendingDec_deg = 0.0;
 static double pendingAlt_deg = 0.0;
 static double pendingAz_deg = 0.0;
+static bool displayGotoTargetValid = false;
+static bool displayGotoTargetAltAz = false;
+static double displayRequestedRa_deg = 0.0;
+static double displayRequestedDec_deg = 0.0;
+static double displayRequestedAlt_deg = 0.0;
+static double displayRequestedAz_deg = 0.0;
 static double pendingNudgeAltDelta = 0.0;
 static double pendingNudgeAzDelta = 0.0;
 bool asyncAltAzSlewPending = false;
 static unsigned long asyncAltAzSlewEarliestMs = 0;
 bool asyncNudgePending = false;
 bool asyncRaDecReadPending = false;
-bool asyncAltAzReadPending = false;
 
 static void clearQueuedGoto(const char* reason) {
   if (queuedGotoType != QUEUED_GOTO_NONE) {
@@ -112,17 +329,11 @@ bool queueRelativeAltAzGoto(double altDelta, double azDelta, uint8_t source, con
               newAz);
 
   if (mountCommandPathBusy()) {
-    return enqueueGotoAltAz(newAlt, newAz, source, reason ? reason : "nudge while mount busy");
+    return enqueueGotoAltAz(newAlt, newAz, source, reason ? reason : "nudge while mount busy", false);
   }
 
-  queueAsyncAltAzSlew(newAlt, newAz);
+  queueAsyncAltAzSlew(newAlt, newAz, false);
   return true;
-}
-
-bool mountPollingBlocked() {
-  return asyncSlewRunning || asyncSlewPending || asyncAltAzSlewPending ||
-         asyncNudgePending || asyncRaDecReadPending || asyncAltAzReadPending ||
-         gotoCompletionWatchActive || gotoCompletionVerifyPending;
 }
 
 void markLX200GotoUiStarted(uint8_t source, const char* detail) {
@@ -172,14 +383,14 @@ void handleLX200StopUiRequest(uint8_t source) {
     }
   }
 
+  if (cancelledPending) softAlignmentCancelPendingGoto();
   clearLX200GotoUiState(cancelledPending ? "LX200 :Q# stop/cancel before mount command" : "LX200 :Q# UI stop; real NexStar abort unsupported");
 }
 
 void clearPendingReadRequestsForLX200Goto(const char* srcName) {
-  bool hadPending = asyncRaDecReadPending || asyncAltAzReadPending;
+  bool hadPending = asyncRaDecReadPending;
 
   asyncRaDecReadPending = false;
-  asyncAltAzReadPending = false;
 
   if (hadPending) {
     LOG_SKY_D("LX200 %s GOTO cleared pending read request(s) before mount command", srcName);
@@ -188,25 +399,22 @@ void clearPendingReadRequestsForLX200Goto(const char* srcName) {
 
 bool mountCommandPathBusy() {
   return mountBusy || asyncSlewRunning || asyncSlewPending || asyncAltAzSlewPending ||
-         asyncNudgePending || asyncRaDecReadPending || asyncAltAzReadPending ||
-         gotoCompletionWatchActive || gotoCompletionVerifyPending;
+         asyncNudgePending || asyncRaDecReadPending || mountPositionReadPending() ||
+         gotoCompletionWatchActive ||
+         (gotoCompletionVerifyPending && !gotoCompletionVerificationReadAuthorized);
 }
 
 bool gotoQueueSlewInProgress() {
   return asyncSlewRunning || gotoCompletionWatchActive || gotoCompletionVerifyPending;
 }
 
-unsigned long effectiveGotoQueueTimeoutMs() {
-  // Default timeout is 10 seconds unless a slew is already in progress.
+unsigned long effectiveGotoTimeoutMs() {
+  // The configured GOTO timeout applies to queued requests unless a slew is
+  // already in progress; the active slew owns the mount until completion or
+  // its same configured timeout.
   // During an active slew/completion watch, timeout is deferred until that slew clears.
   if (gotoQueueSlewInProgress()) return 0UL;
-  return gotoQueueTimeoutMs;
-}
-
-unsigned long sanitizeGotoQueueTimeoutMs(unsigned long v) {
-  if (v < 1000UL) v = 1000UL;
-  if (v > 600000UL) v = 600000UL;
-  return v;
+  return gotoTimeoutMs;
 }
 
 const char* queuedGotoTypeName(QueuedGotoType t) {
@@ -233,8 +441,12 @@ bool slewControllerBusy() {
 }
 
 bool slewControllerPendingOrRunning() {
-  return asyncSlewPending || asyncAltAzSlewPending || asyncNudgePending ||
-         asyncRaDecReadPending || asyncAltAzReadPending || asyncSlewRunning;
+  // Admission checks used by the web UI must include the transport lock, not
+  // only the application-side pending flags.  In particular, a serialized
+  // background E read sets mountBusy while it waits for the mount response.
+  // Accepting a GOTO during that window makes the UI report it as accepted
+  // even though the read can still run to its timeout first.
+  return mountCommandPathBusy() || hasQueuedGoto();
 }
 
 bool lx200GotoUiIsActive() {
@@ -249,6 +461,16 @@ bool gotoCompletionVerifyIsPending() {
   return gotoCompletionVerifyPending;
 }
 
+bool beginPostGotoVerificationRead() {
+  if (!gotoCompletionVerifyPending) return false;
+  gotoCompletionVerificationReadAuthorized = true;
+  return true;
+}
+
+void cancelPostGotoVerificationRead() {
+  gotoCompletionVerificationReadAuthorized = false;
+}
+
 void markGotoQueueImmediateAck(const char* protocol, const char* detail) {
   gotoQueueImmediateAcks++;
   LOG_MOUNT_I("Queued GOTO caller acknowledged immediately: protocol=%s detail=%s activeQueue=%s",
@@ -257,7 +479,8 @@ void markGotoQueueImmediateAck(const char* protocol, const char* detail) {
               hasQueuedGoto() ? "yes" : "no");
 }
 
-bool enqueueGotoRaDec(double raDeg, double decDeg, uint8_t source, const char* reason) {
+bool enqueueGotoRaDec(double raDeg, double decDeg, uint8_t source, const char* reason,
+                      bool alignmentTarget) {
   if (hasQueuedGoto()) {
     gotoQueueReplaced++;
     LOG_MOUNT_W("Replacing existing queued GOTO type=%s with new RA/Dec GOTO; old queued age=%lu ms",
@@ -266,6 +489,7 @@ bool enqueueGotoRaDec(double raDeg, double decDeg, uint8_t source, const char* r
   }
 
   queuedGotoType = QUEUED_GOTO_RADEC;
+  queuedGotoAlignmentTarget = alignmentTarget;
   queuedGotoRA_deg = normalizeRA(raDeg);
   queuedGotoDec_deg = decDeg;
   queuedGotoSource = source;
@@ -277,16 +501,23 @@ bool enqueueGotoRaDec(double raDeg, double decDeg, uint8_t source, const char* r
   targetDec_deg = queuedGotoDec_deg;
   lastGotoAcceptedMs = millis();
 
+  if (alignmentTarget) {
+    softAlignmentMarkGoto(queuedGotoRA_deg, queuedGotoDec_deg);
+  } else if (softAlignmentHasPendingGoto()) {
+    softAlignmentCancelPendingGoto();
+  }
+
   LOG_MOUNT_I("Queued RA/Dec GOTO waiting for mount idle: RA_deg=%.6f DEC_deg=%.6f source=%s reason=%s timeout=%lu ms",
               queuedGotoRA_deg,
               queuedGotoDec_deg,
               lx200SourceName(source),
               reason ? reason : "busy",
-              gotoQueueTimeoutMs);
+              gotoTimeoutMs);
   return true;
 }
 
-bool enqueueGotoAltAz(double altDeg, double azDeg, uint8_t source, const char* reason) {
+bool enqueueGotoAltAz(double altDeg, double azDeg, uint8_t source, const char* reason,
+                      bool alignmentTarget) {
   if (hasQueuedGoto()) {
     gotoQueueReplaced++;
     LOG_MOUNT_W("Replacing existing queued GOTO type=%s with new Alt/Az GOTO; old queued age=%lu ms",
@@ -295,6 +526,7 @@ bool enqueueGotoAltAz(double altDeg, double azDeg, uint8_t source, const char* r
   }
 
   queuedGotoType = QUEUED_GOTO_ALTAZ;
+  queuedGotoAlignmentTarget = alignmentTarget;
   queuedGotoAlt_deg = clampAlt(altDeg);
   queuedGotoAz_deg = normalizeAz(azDeg);
   queuedGotoSource = source;
@@ -304,12 +536,22 @@ bool enqueueGotoAltAz(double altDeg, double azDeg, uint8_t source, const char* r
 
   lastGotoAcceptedMs = millis();
 
+  if (alignmentTarget) {
+    double raDeg = 0.0;
+    double decDeg = 0.0;
+    if (altAzToRaDec(queuedGotoAlt_deg, queuedGotoAz_deg, raDeg, decDeg)) {
+      softAlignmentMarkGoto(raDeg, decDeg);
+    }
+  } else if (softAlignmentHasPendingGoto()) {
+    softAlignmentCancelPendingGoto();
+  }
+
   LOG_MOUNT_I("Queued Alt/Az GOTO waiting for mount idle: ALT_deg=%.6f AZ_deg=%.6f source=%s reason=%s timeout=%lu ms",
               queuedGotoAlt_deg,
               queuedGotoAz_deg,
               lx200SourceName(source),
               reason ? reason : "busy",
-              gotoQueueTimeoutMs);
+              gotoTimeoutMs);
   return true;
 }
 
@@ -318,7 +560,7 @@ void serviceGotoQueue() {
 
   unsigned long nowMs = millis();
   unsigned long ageMs = nowMs - queuedGotoMs;
-  unsigned long timeoutMs = effectiveGotoQueueTimeoutMs();
+  unsigned long timeoutMs = effectiveGotoTimeoutMs();
 
   if (timeoutMs > 0UL && ageMs > timeoutMs) {
     gotoQueueTimedOut++;
@@ -327,6 +569,7 @@ void serviceGotoQueue() {
                 (unsigned long)ageMs,
                 timeoutMs);
     clearQueuedGoto("timeout");
+    softAlignmentCancelPendingGoto();
     clearLX200GotoUiState("queued GOTO timed out before mount command started");
     return;
   }
@@ -358,29 +601,76 @@ void serviceGotoQueue() {
     queueAsyncSlew(ra, dec);
   } else if (type == QUEUED_GOTO_ALTAZ) {
     LOG_MOUNT_I("Starting queued Alt/Az GOTO now after wait: ALT_deg=%.6f AZ_deg=%.6f", alt, az);
-    queueAsyncAltAzSlew(alt, az);
+    queueAsyncAltAzSlew(alt, az, queuedGotoAlignmentTarget);
   }
 }
 
 void queueAsyncSlew(double raDeg, double decDeg) {
-  pendingRA_deg = normalizeRA(raDeg);
-  pendingDec_deg = decDeg;
-  targetRA_deg = pendingRA_deg;
-  targetDec_deg = pendingDec_deg;
+  if (!softAlignmentHasPendingGoto() || softAlignmentIsSyncReady()) {
+    softAlignmentMarkGoto(raDeg, decDeg);
+  }
+  softAlignmentCorrectTargetRaDec(raDeg, decDeg, pendingRA_deg, pendingDec_deg);
+  pendingRA_deg = normalizeRA(pendingRA_deg);
+  // A pointing correction must never turn a visible true-sky target into a
+  // below-horizon raw-mount target.  The public target was already checked
+  // above, but the transformed coordinates are what the mount evaluates.
+  // Reject the correction and send the original safe target in that case.
+  if (softAlignmentEnabled() && softAlignmentHasModel() && siteValid && timeValid) {
+    double correctedAlt = 0.0;
+    if (!targetAltitudeFromRaDec(pendingRA_deg, pendingDec_deg, correctedAlt) || correctedAlt < 0.0) {
+      LOG_MOUNT_W("Alignment correction rejected for horizon safety: true RA_deg=%.6f DEC_deg=%.6f -> raw RA_deg=%.6f DEC_deg=%.6f rawAlt=%.3f; using uncorrected target",
+                  raDeg, decDeg, pendingRA_deg, pendingDec_deg, correctedAlt);
+      pendingRA_deg = normalizeRA(raDeg);
+      pendingDec_deg = decDeg;
+    }
+  }
+  // Keep the public destination as the user's true-sky request; the pending
+  // values are the corrected coordinates sent to the raw mount protocol.
+  targetRA_deg = normalizeRA(raDeg);
+  targetDec_deg = decDeg;
+  displayGotoTargetValid = true;
+  displayGotoTargetAltAz = false;
+  displayRequestedRa_deg = targetRA_deg;
+  displayRequestedDec_deg = decDeg;
+  displayRequestedAlt_deg = 0.0;
+  displayRequestedAz_deg = 0.0;
   asyncSlewEarliestMs = millis() + 750;
   lastGotoAcceptedMs = millis();
   asyncSlewPending = true;
   LOG_MOUNT_I("Queued async slew RA_deg=%.6f DEC_deg=%.6f", pendingRA_deg, pendingDec_deg);
 }
 
-void queueAsyncAltAzSlew(double altDeg, double azDeg) {
-  pendingAlt_deg = clampAlt(altDeg);
-  pendingAz_deg = normalizeAz(azDeg);
+void queueAsyncAltAzSlew(double altDeg, double azDeg, bool alignmentTarget) {
+  if (alignmentTarget && (!softAlignmentHasPendingGoto() || softAlignmentIsSyncReady())) {
+    double raDeg = 0.0;
+    double decDeg = 0.0;
+    if (altAzToRaDec(altDeg, azDeg, raDeg, decDeg)) {
+      softAlignmentMarkGoto(raDeg, decDeg);
+    }
+  }
+  softAlignmentCorrectTargetAltAz(altDeg, azDeg, pendingAlt_deg, pendingAz_deg);
   asyncAltAzSlewEarliestMs = millis() + 750;
   lastGotoAcceptedMs = millis();
   asyncAltAzSlewPending = true;
+  displayGotoTargetValid = true;
+  displayGotoTargetAltAz = true;
+  displayRequestedAlt_deg = clampAlt(altDeg);
+  displayRequestedAz_deg = normalizeAz(azDeg);
+  displayRequestedRa_deg = 0.0;
+  displayRequestedDec_deg = 0.0;
   LOGI("Queued async Alt/Az slew ALT_deg=%.6f AZ_deg=%.6f", pendingAlt_deg, pendingAz_deg);
 }
+
+bool gotoDisplayTargetValid() { return displayGotoTargetValid; }
+bool gotoDisplayTargetIsAltAz() { return displayGotoTargetAltAz; }
+double gotoDisplayRequestedRaDeg() { return displayRequestedRa_deg; }
+double gotoDisplayRequestedDecDeg() { return displayRequestedDec_deg; }
+double gotoDisplayCorrectedRaDeg() { return pendingRA_deg; }
+double gotoDisplayCorrectedDecDeg() { return pendingDec_deg; }
+double gotoDisplayRequestedAltDeg() { return displayRequestedAlt_deg; }
+double gotoDisplayRequestedAzDeg() { return displayRequestedAz_deg; }
+double gotoDisplayCorrectedAltDeg() { return pendingAlt_deg; }
+double gotoDisplayCorrectedAzDeg() { return pendingAz_deg; }
 
 void queueAsyncNudge(double altDelta, double azDelta) {
   pendingNudgeAltDelta = altDelta;
@@ -394,7 +684,9 @@ void queueAsyncRaDecRead() {
 }
 
 void queueAsyncAltAzRead() {
-  asyncAltAzReadPending = true;
+  // The public Alt/Az read is fulfilled by a fresh RA/Dec transaction; Alt/Az
+  // is derived locally from that position and the current observer state.
+  asyncRaDecReadPending = true;
 }
 
 void serviceGotoCompletionWatch() {
@@ -403,54 +695,93 @@ void serviceGotoCompletionWatch() {
   unsigned long nowMs = millis();
 
   if (gotoCompletionWatchActive) {
-    while (mountRawAvailable()) {
+    uint8_t consumed = 0;
+    while (mountRawAvailable() && consumed++ < GOTO_COMPLETION_MAX_BYTES_PER_SERVICE) {
       uint8_t b = (uint8_t)mountReadRawByte();
       printRxByte(b);
       markMountResponse();
 
-      if (b == '@') {
-        LOG_MOUNT_I("SkySafari GOTO completion '@' received; clearing LX200 UI slew state before real E/Z verification reads");
+      if (b == NEXSTAR_GOTO_COMPLETION_BYTE) {
+        // NexStar GOTO completion is defined only by '@'. Every other byte,
+        // including 0xFF, remains diagnostic input and never completes a GOTO.
+        LOG_MOUNT_I("GOTO completion byte summary before '@': ignored=%lu 0xFF=%lu firstIgnoredMs=%lu lastIgnoredMs=%lu",
+                    (unsigned long)gotoCompletionIgnoredByteCount,
+                    (unsigned long)gotoCompletionFFByteCount,
+                    (unsigned long)gotoCompletionFirstIgnoredMs,
+                    (unsigned long)gotoCompletionLastIgnoredMs);
+        LOG_MOUNT_I("SkySafari GOTO completion '@' received; clearing LX200 UI slew state before the RA/Dec verification read");
 
         // The original NexStar is now done with the GOTO.  Do not wait for the
-        // slower post-GOTO E/Z verification before telling app clients that the
+        // slower post-GOTO RA/Dec verification before telling app clients that the
         // slew is complete.  SkySafari may keep its Goto/Stop button stuck on
         // Stop if :D# continues to imply slewing or if GR/GD still show the old
         // pre-GOTO cached coordinates.
         asyncSlewRunning = false;
         clearLX200GotoUiState("NexStar final '@' received");
 
-        // Prime only the RA/Dec app-facing cache with the accepted GOTO target
-        // so SkySafari immediately sees coordinates near the requested target.
-        // The real mount-reported E/Z verification below will overwrite this
-        // estimate as soon as it succeeds.
-        primeGotoCompletionRaDec(gotoCompletionTargetRA_deg, gotoCompletionTargetDec_deg, nowMs);
-        LOG_MOUNT_I("SkySafari app-facing RA/Dec cache primed at GOTO completion: RA=%.6f Dec=%.6f until E/Z verification",
-                    cachedRA_deg, cachedDec_deg);
+        if (gotoCompletionTargetAltAz) {
+          invalidateCachesAfterGoto();
+          LOG_MOUNT_I("Alt/Az GOTO completion received; waiting for the next RA/Dec read to derive Alt/Az");
+        } else {
+          LOG_MOUNT_I("RA/Dec GOTO completion received; retaining last verified mount position until fresh verification");
+        }
 
         gotoCompletionWatchActive = false;
         gotoCompletionVerifyPending = true;
+        gotoCompletionVerifyRequestIssued = false;
+        gotoCompletionVerificationReadAuthorized = false;
         gotoCompletionVerifyDueMs = nowMs + POST_GOTO_VERIFY_DELAY_MS;
         gotoCompletionWatchLastLogMs = 0;
+        scheduleNextMountCommand(nowMs);
         return;
       }
 
-      LOG_MOUNT_W("SkySafari GOTO completion watch ignored byte 0x%02X '%c'",
-                  b, isPrintableByte(b) ? b : '.');
+      unsigned long elapsedMs = nowMs - gotoCompletionWatchStartMs;
+      gotoCompletionIgnoredByteCount++;
+      gotoUnexpectedByteTotal++;
+      gotoLastUnexpectedByteMs = millis();
+      if (!gotoCompletionHadUnexpectedByte) {
+        gotoCompletionHadUnexpectedByte = true;
+        gotoUnexpectedByteCycles++;
+      }
+      if (gotoCompletionIgnoredByteCount == 1) gotoCompletionFirstIgnoredMs = elapsedMs;
+      gotoCompletionLastIgnoredMs = elapsedMs;
+      if (b == 0xFF) {
+        gotoCompletionFFByteCount++;
+        gotoUnexpectedFFTotal++;
+        if (!gotoCompletionHadUnexpectedFF) {
+          gotoCompletionHadUnexpectedFF = true;
+          gotoUnexpectedFFCycles++;
+        }
+      }
+      LOG_MOUNT_W("SkySafari GOTO completion watch ignored byte #%lu +%lu ms 0x%02X '%c'",
+                  (unsigned long)gotoCompletionIgnoredByteCount,
+                  (unsigned long)elapsedMs,
+                  b,
+                  isPrintableByte(b) ? b : '.');
     }
 
     if (gotoCompletionWatchLastLogMs == 0 || nowMs - gotoCompletionWatchLastLogMs >= GOTO_COMPLETION_WATCH_LOG_MS) {
       gotoCompletionWatchLastLogMs = nowMs;
-      LOG_MOUNT_I("SkySafari GOTO still waiting for NexStar final '@' before post-GOTO E/Z query; elapsed=%lu ms",
+      LOG_MOUNT_I("SkySafari GOTO still waiting for NexStar final '@' before post-GOTO RA/Dec query; elapsed=%lu ms",
                   (unsigned long)(nowMs - gotoCompletionWatchStartMs));
     }
 
-    if (nowMs - gotoCompletionWatchStartMs > GOTO_TIMEOUT_MS) {
-      LOG_MOUNT_W("SkySafari GOTO timed out waiting for final '@'; not sending E/Z verification because mount completion is unknown");
+    if (gotoTimeoutMs > 0UL && nowMs - gotoCompletionWatchStartMs >= gotoTimeoutMs) {
+      LOG_MOUNT_I("GOTO completion byte summary at timeout: ignored=%lu 0xFF=%lu firstIgnoredMs=%lu lastIgnoredMs=%lu",
+                  (unsigned long)gotoCompletionIgnoredByteCount,
+                  (unsigned long)gotoCompletionFFByteCount,
+                  (unsigned long)gotoCompletionFirstIgnoredMs,
+                  (unsigned long)gotoCompletionLastIgnoredMs);
+      LOG_MOUNT_W("SkySafari GOTO timed out waiting for final '@'; not sending RA/Dec verification because mount completion is unknown");
       gotoCompletionWatchActive = false;
       gotoCompletionVerifyPending = false;
+      gotoCompletionVerifyRequestIssued = false;
+      gotoCompletionVerificationReadAuthorized = false;
       asyncSlewRunning = false;
+      softAlignmentCancelPendingGoto();
       clearLX200GotoUiState("GOTO completion watch timed out");
-      lastMountPollMs = nowMs;
+      scheduleNextMountCommand(nowMs);
     }
     return;
   }
@@ -458,62 +789,49 @@ void serviceGotoCompletionWatch() {
   if (gotoCompletionVerifyPending) {
     if ((long)(nowMs - gotoCompletionVerifyDueMs) < 0) return;
     if (mountBusy) return;
+    if (gotoCompletionVerifyRequestIssued) return;
 
-    gotoCompletionVerifyPending = false;
-
-    LOG_MOUNT_I("Post-GOTO verification: querying actual mount position now with E then Z");
-    double verifyRa = 0.0;
-    double verifyDec = 0.0;
-    double verifyAlt = 0.0;
-    double verifyAz = 0.0;
-
-    if (getRaDec(verifyRa, verifyDec, true)) {
-      LOG_MOUNT_I("Post-GOTO actual RA/Dec FROM MOUNT: RA_deg=%.6f DEC_deg=%.6f RA_hours=%.6f",
-                  verifyRa, verifyDec, verifyRa / 15.0);
-    } else {
-      LOG_MOUNT_W("Post-GOTO actual RA/Dec read failed; keeping previous cache");
-    }
-
-    if (getAltAzFromMount(verifyAlt, verifyAz)) {
-      LOG_MOUNT_I("Post-GOTO actual Alt/Az FROM MOUNT: ALT=%.6f AZ=%.6f", verifyAlt, verifyAz);
-    } else {
-      LOG_MOUNT_W("Post-GOTO actual Alt/Az read failed; keeping previous Alt/Az cache");
-    }
-
-    asyncSlewRunning = false;
-    markMountPollTimestamp();
-    LOG_MOUNT_I("Post-GOTO verification finished");
+    // This is a one-shot handoff to the serialized position reader. The
+    // pending flag remains set until the read completes, but the request must
+    // not be emitted again on every loop iteration.
+    gotoCompletionVerifyRequestIssued = true;
+    gotoCompletionVerifyDueMs = 0;
+    mountTraceSetContext(MOUNT_TRACE_POST_GOTO_VERIFY);
+    LOG_MOUNT_I("Post-GOTO verification requested through serialized background E-read");
+    requestMountPositionRead(true, "post-GOTO verification");
   }
 }
 
+void completePostGotoVerification(bool success) {
+  if (!gotoCompletionVerifyPending) return;
+  gotoCompletionVerifyPending = false;
+  gotoCompletionVerifyRequestIssued = false;
+  gotoCompletionVerificationReadAuthorized = false;
+  asyncSlewRunning = false;
+  if (success) {
+    computeAltAzFromRaDec();
+    LOG_MOUNT_I("Post-GOTO verification succeeded from fresh mount RA/Dec");
+    softAlignmentMarkGotoPositionReady(true);
+  } else {
+    LOG_MOUNT_W("Post-GOTO verification failed; retaining last verified cache");
+    softAlignmentCancelPendingGoto();
+  }
+  gotoCompletionTargetAltAz = false;
+  LOG_MOUNT_I("Post-GOTO verification finished");
+}
+
 void serviceAsyncSlew() {
+  if (asyncGotoCommandActive) {
+    serviceAsyncGotoCommand();
+    return;
+  }
+
   if (mountBusy || asyncSlewRunning) return;
 
   if (asyncRaDecReadPending) {
     LOGI("Starting queued RA/Dec read now");
     asyncRaDecReadPending = false;
-    double ra = 0.0;
-    double dec = 0.0;
-    if (getRaDec(ra, dec, true)) {
-      // Do not compute/overwrite mount-reported Alt/Az after RA/Dec read.
-      LOGI("Queued RA/Dec read complete");
-    } else {
-      LOGW("Queued RA/Dec read failed");
-    }
-    return;
-  }
-
-  if (asyncAltAzReadPending) {
-    LOGI("Starting queued Alt/Az read now");
-    asyncAltAzReadPending = false;
-    double alt = 0.0;
-    double az = 0.0;
-    if (getAltAz(alt, az, true)) {
-      // Do not compute/overwrite mount-reported RA/Dec after Alt/Az read.
-      LOGI("Queued Alt/Az read complete");
-    } else {
-      LOGW("Queued Alt/Az read failed");
-    }
+    requestMountPositionRead(false, "queued RA/Dec read");
     return;
   }
 
@@ -533,21 +851,11 @@ void serviceAsyncSlew() {
     if ((long)(millis() - asyncSlewEarliestMs) < 0) return;
     LOG_MOUNT_I("Starting queued async RA/Dec slew now");
     asyncSlewPending = false;
-    if (gotoRaDec(pendingRA_deg, pendingDec_deg)) {
-      gotoCompletionWatchActive = true;
-      gotoCompletionVerifyPending = false;
-      gotoCompletionWatchStartMs = millis();
-      gotoCompletionWatchLastLogMs = 0;
-      gotoCompletionVerifyDueMs = 0;
-      gotoCompletionTargetRA_deg = pendingRA_deg;
-      gotoCompletionTargetDec_deg = pendingDec_deg;
-      asyncSlewRunning = true;
-      LOG_MOUNT_I("SkySafari GOTO payload sent; watching non-blocking for NexStar final '@' before E/Z verification reads");
-    } else {
-      asyncSlewRunning = false;
-      clearLX200GotoUiState("queued RA/Dec slew failed before mount command accepted");
-      LOG_MOUNT_W("Queued RA/Dec slew failed before completion watch could start");
+    if (!startAsyncGotoCommand(false, pendingRA_deg, pendingDec_deg)) {
+      asyncSlewPending = true;
+      return;
     }
+    LOG_MOUNT_I("Queued RA/Dec GOTO handshake scheduled; main loop remains available while waiting for '#'");
     return;
   }
 
@@ -555,10 +863,11 @@ void serviceAsyncSlew() {
     if ((long)(millis() - asyncAltAzSlewEarliestMs) < 0) return;
     LOGI("Starting queued async Alt/Az slew now");
     asyncAltAzSlewPending = false;
-    if (gotoAltAz(pendingAlt_deg, pendingAz_deg)) {
-      LOGI("Queued Alt/Az slew accepted; pausing mount polls while SkySafari stays responsive");
-      markMountPollTimestamp();
+    if (!startAsyncGotoCommand(true, pendingAlt_deg, pendingAz_deg)) {
+      asyncAltAzSlewPending = true;
+      return;
     }
+    LOGI("Queued Alt/Az GOTO handshake scheduled; main loop remains available while waiting for '#'");
     return;
   }
 }

@@ -1,5 +1,10 @@
 # Client and endpoint matrix
 
+Default ports in v1.0.0-rc2 are HTTP 80, Telnet 23, SkySafari/LX200 4030,
+Stellarium 10001, Alpaca HTTP 11111, and Alpaca discovery UDP 32227. HTTP
+service ports may be changed in Setup; use the device status output as the
+authoritative value after configuration.
+
 | Client or service | Transport / port | Position reads | GOTO / motion | Response source | Notes |
 | --- | --- | --- | --- | --- | --- |
 | SkySafari Wi-Fi | LX200 TCP / `LX200_PORT` | Cached position or async mount read | Queued RA/Dec or Alt/Az path | LX200 text | Single-command mount rules apply. |

@@ -9,6 +9,8 @@
 #include "position_cache.h"
 #include "settings.h"
 #include "slew_controller.h"
+#include "soft_alignment.h"
+#include "web_ui_asset.h"
 #include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -28,13 +30,13 @@
 #else
   #include <WiFi.h>
   #include <HTTPClient.h>
-  #include <WebServer.h>
 
   #include <WiFiUdp.h>
   extern "C" {
     #include "esp_https_server.h"
   }
   #include "esp_system.h"
+  #include "esp_heap_caps.h"
   #include "freertos/FreeRTOS.h"
   #include "freertos/task.h"
 #endif
@@ -43,17 +45,37 @@
 const bool ESP32_FORCE_AP_DEFAULTS = false;
 const bool ESP32_DISABLE_LITTLEFS_SETTINGS = true; // ESP32 uses Preferences/NVS instead
 const bool ESP32_BOOT_AP_ONLY = false;
-const bool ESP32_BOOT_DISABLE_BACKGROUND_POLLING = false;
 const bool ESP32_BOOT_WEB_ONLY = false;
 
-const char* FW_VERSION = "v5.29";
+const char* FW_VERSION = "v2.2.50";
 const char* FW_NAME = "NexStar Protocol Converter";
+
+static size_t largestFreeHeapBytes() {
+#if defined(ESP32)
+  return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+#else
+  return 0;
+#endif
+}
 
 // Stability defaults: preserve all features, but avoid surprise background load.
 const bool WEB_STARTUP_READ_MOUNT = false;
 const unsigned long WEB_STATUS_REFRESH_MS = 8000;
 const unsigned long WEB_LOG_REFRESH_MS = 5000;
 extern const bool SERIAL_MIRROR_FULL_WIFI_LOGS = true; // mirror the same formatted Full WiFi log lines to USB serial
+
+#if defined(ESP32)
+  // D2 on the classic ESP32 Dev Module is GPIO2.  Keep the LED state
+  // deliberately sparse: solid for Bluetooth startup/client activity and
+  // short pulses only for faults, so it does not add meaningful CPU load.
+  #define HEARTBEAT_LED_ENABLED 1
+  #define HEARTBEAT_LED_PIN 2
+  #define HEARTBEAT_LED_ACTIVE_LOW 0
+  #define STATUS_LED_PULSE_MS 100UL
+  #define STATUS_LED_SLOW_INTERVAL_MS 3000UL
+  #define STATUS_LED_NORMAL_INTERVAL_MS 1000UL
+  #define STATUS_LED_FAST_INTERVAL_MS 300UL
+#endif
 
 
 // HTTPS setup credentials and state are stored separately.
@@ -68,13 +90,63 @@ unsigned long webCpuLastIdle1 = 0;
 unsigned long webCpuLastRuntimeTotal = 0;
 int webCpuLoadPct = -1;
 
+#if defined(ESP32)
+// vTaskGetRunTimeStats() reports cumulative task time against a shared
+// wall-time counter.  Keep a separate interval sample so the UI can show
+// the actual idle/busy percentage of each CPU instead of making the user
+// infer it from counters accumulated since boot.
+static unsigned long taskCoreLoadLastWallUs = 0;
+static unsigned long taskCoreLoadLastIdle0 = 0;
+static unsigned long taskCoreLoadLastIdle1 = 0;
+static int taskCore0BusyPct = -1;
+static int taskCore1BusyPct = -1;
+
+// TaskStatus_t is also used to add CPU affinity to the full task report.
+// The snapshot exists only while a report is being formatted.
+static TaskStatus_t *taskAffinityRows = nullptr;
+static UBaseType_t taskAffinityRowCount = 0;
+#endif
+
 double approxIpLatitudeDeg = 0.0;
 double approxIpLongitudeDeg = 0.0;
 String approxIpLocationText = "";
 String approxIpLocationStatus = "Not fetched";
 bool approxIpLocationValid = false;
 
-const char* currentWebRequestPath = "";
+#if defined(ESP32)
+static volatile bool approxIpFetchRequested = false;
+static volatile bool approxIpFetchRunning = false;
+static TaskHandle_t approxIpFetchTaskHandle = nullptr;
+#endif
+
+// NTP is deliberately driven as a loop-level state machine.  The ESP32
+// getLocalTime(timeout) helper waits inside the caller, which previously made
+// one failed NTP attempt monopolize the application loop for ten seconds.
+static bool ntpSyncPending = false;
+static unsigned long ntpSyncStartedMs = 0;
+static bool ntpSyncForceLog = false;
+static const unsigned long NTP_SYNC_TIMEOUT_MS = 10000UL;
+
+// Serial input is accumulated a byte at a time so a partially typed command
+// cannot make the main loop wait in Stream::readStringUntil().
+static String serialInputBuffer = "";
+static bool serialInputSawCR = false;
+
+#if defined(ESP32)
+// The BT setup server owns one client at a time, but request bytes are read
+// incrementally so a slow browser cannot hold the application loop in a
+// sequence of readStringUntil() calls.
+static WiFiClient tinySetupClient;
+static String tinySetupRequestBuffer = "";
+static unsigned long tinySetupLastActivityMs = 0;
+static const unsigned long TINY_SETUP_REQUEST_IDLE_MS = 10000UL;
+#endif
+
+#if defined(ESP32)
+thread_local String currentWebRequestPath = "";
+#else
+String currentWebRequestPath = "";
+#endif
 
 
 bool alpacaConnected = true;
@@ -108,9 +180,140 @@ int pendingLocalMinute = 0;
 int pendingLocalSecond = 0;
 
 uint32_t serverTransactionID = 0;
+// Telnet menu state is reset before a requested reboot. Keep it local to the
+// main firmware translation unit; no other service owns this UI state.
+static uint8_t telnetMenuLevel = 0;
+
+// Startup is deliberately one-way for each boot.  The device first gives a
+// Classic-Bluetooth client an exclusive 60-second opportunity, then starts
+// the complete WiFi service set if no client arrived.  The mount command
+// stream is shared by both steady-state phases and is not changed here.
+enum StartupPhase {
+  STARTUP_BT_WAIT,
+  STARTUP_BT_ONLY,
+  STARTUP_WIFI_FULL
+};
+
+static StartupPhase startupPhase = STARTUP_BT_WAIT;
+static unsigned long startupPhaseStartedMs = 0;
+static bool startupForceBtPin = false;
+static bool fullWifiNetworkStarted = false;
+static bool httpsNormalHttpSuspendPending = false;
+static bool httpsNormalHttpSuspended = false;
+static const unsigned long BT_STARTUP_WAIT_MS = 60000UL;
+static const int BT_STARTUP_FORCE_PIN = 27;
 
 void serviceGotoCompletionWatch();
 void serviceGotoQueue();
+
+static const char* startupPhaseName() {
+  switch (startupPhase) {
+    case STARTUP_BT_WAIT: return "Bluetooth wait";
+    case STARTUP_BT_ONLY: return "Bluetooth only";
+    case STARTUP_WIFI_FULL: return "Full WiFi";
+    default: return "Unknown";
+  }
+}
+
+static void registerAndStartFullWifiServices();
+static void startFullWifiRuntime(const char* reason);
+static void serviceFullWifiNetworkStartup();
+static void serviceStartupPhase();
+
+#if defined(ESP32)
+bool heartbeatLedOn = false;
+unsigned long statusLedNextMs = 0;
+unsigned long statusLedPulseOffMs = 0;
+
+enum StatusLedCondition : uint8_t {
+  STATUS_LED_IDLE = 0,
+  STATUS_LED_BT_WAIT,
+  STATUS_LED_ACTIVE,
+  STATUS_LED_WIFI_DEGRADED,
+  STATUS_LED_MOUNT_FAULT,
+  STATUS_LED_COMBINED_FAULT
+};
+
+uint8_t statusLedCondition = STATUS_LED_IDLE;
+
+void heartbeatLedWrite(bool on) {
+#if HEARTBEAT_LED_ENABLED
+  if (on == heartbeatLedOn) return;
+  heartbeatLedOn = on;
+  digitalWrite(HEARTBEAT_LED_PIN, HEARTBEAT_LED_ACTIVE_LOW ? (on ? LOW : HIGH) : (on ? HIGH : LOW));
+#endif
+}
+
+void heartbeatLedBegin() {
+#if HEARTBEAT_LED_ENABLED
+  pinMode(HEARTBEAT_LED_PIN, OUTPUT);
+  heartbeatLedOn = true;
+  heartbeatLedWrite(false);
+#endif
+}
+
+void heartbeatLedSet(bool on) {
+#if HEARTBEAT_LED_ENABLED
+  heartbeatLedWrite(on);
+#endif
+}
+
+uint8_t currentStatusLedCondition() {
+  // The current startup state machine replaces the old saved-mode test.
+  // Both the wait and forced Bluetooth-only phases are intentionally solid.
+  if (startupPhase != STARTUP_WIFI_FULL) return STATUS_LED_BT_WAIT;
+
+  const bool mountFault = mountCommFault;
+  const bool wifiFault = wifiRuntimeEnabled && staConfigured &&
+                         (!staConnected || WiFi.status() != WL_CONNECTED);
+  if (mountFault && wifiFault) return STATUS_LED_COMBINED_FAULT;
+  if (mountFault) return STATUS_LED_MOUNT_FAULT;
+  if (wifiFault) return STATUS_LED_WIFI_DEGRADED;
+  if (bluetoothClientConnected() || lx200WifiClientConnected ||
+      stellariumClientConnected || (telnetClient && telnetClient.connected())) {
+    return STATUS_LED_ACTIVE;
+  }
+  return STATUS_LED_IDLE;
+}
+
+void statusLedSelectCondition(uint8_t next) {
+  if (next == statusLedCondition) return;
+  statusLedCondition = next;
+  statusLedNextMs = millis();
+  heartbeatLedSet(false);
+}
+
+void statusLedService() {
+  static unsigned long nextConditionCheckMs = 0;
+  const unsigned long now = millis();
+  if ((long)(now - nextConditionCheckMs) < 0) return;
+  nextConditionCheckMs = now + 50;
+  statusLedSelectCondition(currentStatusLedCondition());
+
+  if (statusLedCondition == STATUS_LED_IDLE) {
+    heartbeatLedSet(false);
+    return;
+  }
+  if (statusLedCondition == STATUS_LED_BT_WAIT || statusLedCondition == STATUS_LED_ACTIVE) {
+    heartbeatLedSet(true);
+    return;
+  }
+
+  if (heartbeatLedOn && (long)(now - statusLedPulseOffMs) >= 0) heartbeatLedWrite(false);
+  if ((long)(now - statusLedNextMs) < 0) return;
+
+  const bool combinedFault = statusLedCondition == STATUS_LED_COMBINED_FAULT;
+  const bool mountFault = statusLedCondition == STATUS_LED_MOUNT_FAULT;
+  const unsigned long interval = combinedFault ? STATUS_LED_FAST_INTERVAL_MS :
+                                 mountFault ? STATUS_LED_SLOW_INTERVAL_MS :
+                                 STATUS_LED_NORMAL_INTERVAL_MS;
+  heartbeatLedWrite(true);
+  statusLedPulseOffMs = now + STATUS_LED_PULSE_MS;
+  statusLedNextMs = now + interval;
+}
+#else
+void statusLedService() {}
+#endif
 
 // Full WiFi log lines are mirrored to serial by addLogLine().
 // Use LOG_* / LOG_*_CAT macros for formatted serial-visible logging.
@@ -360,7 +563,7 @@ bool webTraceEnabled() {
 }
 
 const char* currentRouteForLog() {
-  if (currentWebRequestPath && currentWebRequestPath[0]) return currentWebRequestPath;
+  if (currentWebRequestPath.length()) return currentWebRequestPath.c_str();
   return "";
 }
 
@@ -622,14 +825,14 @@ String basicStatusText() {
   s += "MOUNT\n";
   s += "State: " + mountHealthLine() + "\n";
   s += "Operation: ";
-  if (mountBusy || asyncSlewRunning || asyncSlewPending) s += "Slewing / waiting for completion";
+  if (queuedGotoOrSlewActive()) s += "Slewing / waiting for completion";
   else if (hasQueuedGoto()) s += "GOTO queued";
   else s += "Idle";
   s += "\n";
   s += "Last response: " + String(lastMountResponseMs == 0 ? 0 : millis() - lastMountResponseMs) + " ms ago\n";
   s += "Mount uptime: " + formatMountUptime() + " h:mm\n";
-  s += "Current polling: " + String(effectiveMountPollIntervalMs()) + " ms (" + String(positionDemandActive() ? "active" : "idle") + ")\n";
-  s += "Idle poll interval: " + String(idlePollIntervalMs) + " ms\n";
+  s += "Command stream: " + String(commandStreamEnabled ? "enabled" : "disabled") + "\n";
+  s += "Command delay: " + String(pollIntervalMs) + " ms" + String(pollIntervalMs == 0 ? " (immediate)" : "") + "\n";
   if (mountCommFault && lastMountFault.length()) s += "Fault: " + lastMountFault + "\n";
   s += "\nPOSITION\n";
   s += "RA / Dec: ";
@@ -653,19 +856,18 @@ String taskStatsSectionText(bool basicMode);
 
 String basicSystemHealthText() {
   String s;
-  s += "SCHEDULER\n";
-  s += "Active poll interval: " + String(pollIntervalMs) + " ms\n";
-  s += "Idle poll interval: " + String(idlePollIntervalMs) + " ms\n";
-  s += "Effective poll interval: " + String(effectiveMountPollIntervalMs()) + " ms\n";
-  s += "Position demand: " + String(positionDemandActive() ? "active" : "idle") + "\n";
-  s += "Poll latency current/max: " + String(lastPollSchedulerLatencyMs) + "/" + String(maxPollSchedulerLatencyMs) + " ms\n";
-  s += "Missed poll deadlines: " + String(mountPollsMissedDeadline) + "\n";
+  s += "COMMAND STREAM\n";
+  s += "State: " + String(commandStreamEnabled ? "enabled" : "disabled") + "\n";
+  s += "Command delay: " + String(pollIntervalMs) + " ms" + String(pollIntervalMs == 0 ? " (immediate)" : "") + "\n";
+  s += "Command latency current/max: " + String(lastPollSchedulerLatencyMs) + "/" + String(maxPollSchedulerLatencyMs) + " ms\n";
+  s += "Missed command deadlines: " + String(mountPollsMissedDeadline) + "\n";
   s += "Mount uptime: " + formatMountUptime() + " h:mm\n";
   s += "Loop latency current/max: " + String(lastLoopLatencyMs) + "/" + String(maxLoopLatencyMs) + " ms\n";
   s += "\nRELIABILITY\n";
-  s += "Poll failures: " + String(backgroundPollFailCount) + "\n";
-  s += "Polling auto-disabled: " + String(backgroundPollingAutoDisabled ? "yes" : "no") + "\n";
+  s += "Read failures: " + String(backgroundPollFailCount) + "\n";
+  s += "GOTO unexpected bytes / 0xFF: " + String(gotoUnexpectedByteTotal) + " / " + String(gotoUnexpectedFFTotal) + "\n";
   s += "Free heap: " + String(ESP.getFreeHeap()) + " bytes\n";
+  s += "Largest free block: " + String(largestFreeHeapBytes()) + " bytes\n";
   s += "Uptime: " + formatUptime() + "\n";
   s += "\n";
   s += taskStatsSectionText(true);
@@ -677,16 +879,18 @@ String basicSystemHealthText() {
 
 String systemHealthText() {
   String s;
-  s += "=== POLL SCHEDULER ===\n";
-  s += "Policy: fixed interval, highest loop priority\n";
-  s += "Interval: " + String(pollIntervalMs) + " ms\n";
+  s += "=== COMMAND STREAM ===\n";
+  s += "Policy: serialized nonblocking mount transactions\n";
+  s += "Enabled: " + String(commandStreamEnabled ? "yes" : "no") + "\n";
+  s += "Command delay: " + String(pollIntervalMs) + " ms" + String(pollIntervalMs == 0 ? " (immediate)" : "") + "\n";
+  s += "Poll timeout: " + String(pollTimeoutMs) + " ms" + String(pollTimeoutMs == 0 ? " (unlimited)" : "") + "\n";
+  s += "GOTO timeout: " + String(gotoTimeoutMs) + " ms\n";
   s += "Scheduler latency current/max: " + String(lastPollSchedulerLatencyMs) + "/" + String(maxPollSchedulerLatencyMs) + " ms\n";
-  s += "Polls started: " + String(mountPollsStarted) + "\n";
+  s += "Position reads started: " + String(mountPollsStarted) + "\n";
   s += "Mount uptime: " + formatMountUptime() + " h:mm\n";
   s += "Deferred while command active: " + String(mountPollsDeferredBusy) + "\n";
-  s += "Missed deadlines: " + String(mountPollsMissedDeadline) + "\n";
-  s += "Background poll failures: " + String(backgroundPollFailCount) + "\n";
-  s += "Polling auto-disabled: " + String(backgroundPollingAutoDisabled ? "yes" : "no") + "\n\n";
+  s += "Missed command deadlines: " + String(mountPollsMissedDeadline) + "\n";
+  s += "Position read failures: " + String(backgroundPollFailCount) + "\n\n";
   s += "=== LOOP PERFORMANCE ===\n";
   s += "Loop latency current/max: " + String(lastLoopLatencyMs) + "/" + String(maxLoopLatencyMs) + " ms\n";
   s += "Loop execution current/max: " + String(lastLoopTimeMs) + "/" + String(maxLoopTimeMs) + " ms\n";
@@ -697,6 +901,10 @@ String systemHealthText() {
   s += "Single-command discipline: enabled\n";
   s += "Position cache replies/misses: " + String(positionApiCacheReplies) + "/" + String(positionApiCacheMisses) + "\n";
   s += "Cached replies while queued/slewing: " + String(queuedGotoPositionCacheReplies) + "\n";
+  s += "GOTO unexpected bytes total/0xFF: " + String(gotoUnexpectedByteTotal) + "/" + String(gotoUnexpectedFFTotal) + "\n";
+  s += "GOTO cycles with unexpected bytes/0xFF: " + String(gotoUnexpectedByteCycles) + "/" + String(gotoUnexpectedFFCycles) + "\n";
+  s += "Last unexpected byte age: " + String(gotoLastUnexpectedByteMs == 0 ? 0 : millis() - gotoLastUnexpectedByteMs) + " ms\n";
+  s += "Mount trace entries: " + String(mountTraceEntryCount()) + "/64 (use mounttrace)\n";
   s += "LX200 common-router commands: " + String(lx200CommonRouterCommands) + "\n";
   s += "LX200 GOTO started/completed/stop requests: " + String((unsigned long)lx200GotoUiStartedCount) + "/" + String((unsigned long)lx200GotoUiCompletedCount) + "/" + String((unsigned long)lx200GotoUiStopRequests) + "\n\n";
   s += "=== GOTO QUEUE ===\n";
@@ -704,7 +912,7 @@ String systemHealthText() {
   s += "Accepted/started/timed out/replaced: " + String(gotoQueueAccepted) + "/" + String(gotoQueueStarted) + "/" + String(gotoQueueTimedOut) + "/" + String(gotoQueueReplaced) + "\n";
   s += "Nudge queue requests: " + String(nudgeGotoQueueRequests) + "\n";
   s += "Immediate caller ACKs: " + String(gotoQueueImmediateAcks) + "\n";
-  s += "Configured/effective timeout: " + String(gotoQueueTimeoutMs) + "/" + String(effectiveGotoQueueTimeoutMs()) + " ms\n\n";
+  s += "GOTO timeout/effective queue timeout: " + String(gotoTimeoutMs) + "/" + String(effectiveGotoTimeoutMs()) + " ms\n\n";
   s += "=== MEMORY AND PLATFORM ===\n";
   s += "Board: " + String(BOARD_NAME) + "\n";
   s += "CPU: " + String(ESP.getCpuFreqMHz()) + " MHz\n";
@@ -712,6 +920,7 @@ String systemHealthText() {
 #if defined(ESP32)
   s += "Minimum free heap: " + String(ESP.getMinFreeHeap()) + " bytes\n";
 #endif
+  s += "Largest free block: " + String(largestFreeHeapBytes()) + " bytes\n";
   s += "Flash/sketch/free sketch: " + String(ESP.getFlashChipSize()) + "/" + String(ESP.getSketchSize()) + "/" + String(ESP.getFreeSketchSpace()) + " bytes\n";
   s += "Reset reason: " + resetReasonText() + "\n\n";
   s += "=== NETWORK ===\n";
@@ -731,7 +940,7 @@ String systemHealthText() {
 
 String mountHealthLine() {
   if (mountCommFault) return "Mount Not Responding";
-  if (mountBusy || asyncSlewRunning || asyncSlewPending) return "Mount Busy / Slewing";
+  if (queuedGotoOrSlewActive()) return "Mount Busy / Slewing";
   if (lastMountResponseMs > 0) return "Mount Connected";
   return "Mount Unknown";
 }
@@ -772,26 +981,28 @@ String currentStateText() {
   s += "Bluetooth client: " + String(bluetoothClientConnected() ? "connected" : "idle") + "\n";
 #endif
   s += "Web HTTP port: " + String(HTTP_WEB_PORT) + "\n";
+  s += "Telnet console: " + String(telnetEnabled ? "enabled" : "disabled") + "\n";
   s += "Alpaca/LX200/Discovery ports: " + String(bridgeMode == BRIDGE_MODE_WIFI_FULL ? ALPACA_PORT : 0) + "/" + String(bridgeMode == BRIDGE_MODE_WIFI_FULL ? LX200_PORT : 0) + "/" + String(bridgeMode == BRIDGE_MODE_WIFI_FULL ? ALPACA_DISCOVERY_PORT : 0) + "\n\n";
   s += "=== CONTROL SETTINGS ===\n";
-  s += "Active poll interval: " + String(pollIntervalMs) + " ms\n";
-  s += "Idle poll interval: " + String(idlePollIntervalMs) + " ms\n";
-  s += "Effective poll interval: " + String(effectiveMountPollIntervalMs()) + " ms (" + String(positionDemandActive() ? "active" : "idle") + ")\n";
+  s += "Command stream: " + String(commandStreamEnabled ? "enabled" : "disabled") + "\n";
+  s += "Command delay: " + String(pollIntervalMs) + " ms" + String(pollIntervalMs == 0 ? " (immediate)" : "") + "\n";
   s += "Client throttle: " + String(minClientPollIntervalMs) + " ms\n";
   s += "Selected nudge rate: " + String(webSelectedRateIndex + 1) + " (" + String(nudgeRateDeg[webSelectedRateIndex], 3) + " deg)\n";
   s += "Log level: " + String(logLevelName(LOG_LEVEL)) + "\n";
   return s;
 }
 
-String getLogText() {
+String getLogText(size_t maxBytes = 0) {
   String out;
   int count = logWrapped ? LOG_BUFFER_LINES : logWriteIndex;
   if (count <= 0) return "";
+  if (maxBytes) out.reserve(maxBytes < 4096 ? maxBytes : 4096);
 
   // Newest first. Filtering happens at write time with lightweight subsystem masks.
   for (int i = 0; i < count; i++) {
     int idx = logWriteIndex - 1 - i;
     while (idx < 0) idx += LOG_BUFFER_LINES;
+    if (maxBytes && out.length() + logBuffer[idx].length() + 1 > maxBytes) break;
     out += logBuffer[idx];
     out += "\n";
     yield();
@@ -800,11 +1011,271 @@ String getLogText() {
   return out;
 }
 
+String sampleWebCpuLoadText();
+
+static void compactJsonComma(String &json, bool &first) {
+  if (!first) json += ',';
+  first = false;
+}
+
+static void compactJsonString(String &json, bool &first, const char *key, const char *value) {
+  compactJsonComma(json, first);
+  json += '"';
+  json += key;
+  json += "\":\"";
+  if (value) {
+    for (const char *p = value; *p; ++p) {
+      const char c = *p;
+      if (c == '"' || c == '\\') {
+        json += '\\';
+        json += c;
+      } else if ((unsigned char)c < 0x20) {
+        json += ' ';
+      } else {
+        json += c;
+      }
+    }
+  }
+  json += '"';
+}
+
+static void compactJsonString(String &json, bool &first, const char *key, const String &value) {
+  compactJsonString(json, first, key, value.c_str());
+}
+
+static void compactJsonBool(String &json, bool &first, const char *key, bool value) {
+  compactJsonComma(json, first);
+  json += '"';
+  json += key;
+  json += value ? "\":true" : "\":false";
+}
+
+static void compactJsonUnsigned(String &json, bool &first, const char *key, unsigned long value) {
+  char valueText[24];
+  snprintf(valueText, sizeof(valueText), "%lu", value);
+  compactJsonComma(json, first);
+  json += '"';
+  json += key;
+  json += "\":";
+  json += valueText;
+}
+
+static void compactJsonSigned(String &json, bool &first, const char *key, long value) {
+  char valueText[24];
+  snprintf(valueText, sizeof(valueText), "%ld", value);
+  compactJsonComma(json, first);
+  json += '"';
+  json += key;
+  json += "\":";
+  json += valueText;
+}
+
+static void compactJsonDouble(String &json, bool &first, const char *key, double value, uint8_t decimals = 6) {
+  char valueText[40];
+  snprintf(valueText, sizeof(valueText), "%.*f", (int)decimals, value);
+  compactJsonComma(json, first);
+  json += '"';
+  json += key;
+  json += "\":";
+  json += valueText;
+}
+
+static String compactStatusSummary() {
+  String text;
+  text.reserve(360);
+  text += "Mount: ";
+  text += mountHealthLine();
+  text += "\nPosition: ";
+  if (mountCurrentRaDecValid) {
+    text += String(mountCurrentRA_deg / 15.0, 6);
+    text += " h, ";
+    text += String(mountCurrentDec_deg, 6);
+    text += " deg";
+  } else {
+    text += "not available";
+  }
+  text += "\nCommand stream: ";
+  text += commandStreamEnabled ? "enabled" : "disabled";
+  text += "\nCommand delay: ";
+  text += String(pollIntervalMs);
+  text += " ms";
+  if (mountCommFault && lastMountFault.length()) {
+    text += "\nFault: ";
+    text += lastMountFault;
+  }
+  return text;
+}
+
+static String compactSystemSummary() {
+  String text;
+  text.reserve(360);
+  text += "STA: ";
+  text += staConnected ? "connected" : "disconnected";
+  text += "\nHeap: ";
+  text += String(ESP.getFreeHeap());
+  text += " bytes\nLargest block: ";
+  text += String(largestFreeHeapBytes());
+  text += " bytes\nPolls: ";
+  text += String(mountPollsSucceeded);
+  text += "/";
+  text += String(mountPollsStarted);
+  text += " succeeded";
+  text += "\nRead failures: ";
+  text += String(backgroundPollFailCount);
+  return text;
+}
+
+static void handleCompactStatusPage() {
+  bool first = true;
+  String json;
+  // This route is used by the browser every few seconds. Keep the whole
+  // response in one reserved allocation and omit the detailed diagnostics;
+  // the explicit non-compact route remains the diagnostic endpoint.
+  json.reserve(3800);
+  json += '{';
+
+  compactJsonString(json, first, "board", BOARD_NAME);
+  compactJsonString(json, first, "ip", WiFi.softAPIP().toString());
+  compactJsonString(json, first, "apIp", WiFi.softAPIP().toString());
+  compactJsonString(json, first, "staIp", WiFi.localIP().toString());
+  compactJsonString(json, first, "lastStaIp", lastStaIp);
+  compactJsonString(json, first, "staSsid", staSsid);
+  compactJsonBool(json, first, "staConfigured", staConfigured);
+  compactJsonBool(json, first, "staConnected", staConnected && WiFi.status() == WL_CONNECTED);
+  compactJsonString(json, first, "wifiMode", wifiModeText);
+  compactJsonString(json, first, "wifiStatus", lastWifiStatus);
+  compactJsonString(json, first, "bridgeMode", bridgeModeName());
+  compactJsonBool(json, first, "bluetoothEnabled", bluetoothRuntimeIsEnabled());
+  compactJsonBool(json, first, "bluetoothConnected", bluetoothClientConnected());
+  compactJsonBool(json, first, "alpacaConnected", bridgeMode == BRIDGE_MODE_WIFI_FULL && alpacaConnected);
+  compactJsonUnsigned(json, first, "alpacaHttpRequests", bridgeMode == BRIDGE_MODE_WIFI_FULL ? alpacaHttpRequests : 0);
+  compactJsonBool(json, first, "stellariumConnected", bridgeMode == BRIDGE_MODE_WIFI_FULL && stellariumClientConnected);
+  compactJsonUnsigned(json, first, "stellariumRxPackets", bridgeMode == BRIDGE_MODE_WIFI_FULL ? stellariumRxPackets : 0);
+  compactJsonUnsigned(json, first, "stellariumTxPackets", bridgeMode == BRIDGE_MODE_WIFI_FULL ? stellariumTxPackets : 0);
+  compactJsonUnsigned(json, first, "stellariumBadPackets", bridgeMode == BRIDGE_MODE_WIFI_FULL ? stellariumBadPackets : 0);
+  compactJsonBool(json, first, "lx200WifiConnected", bridgeMode == BRIDGE_MODE_WIFI_FULL && lx200WifiClientConnected);
+  compactJsonUnsigned(json, first, "lx200WifiRxCommands", bridgeMode == BRIDGE_MODE_WIFI_FULL ? lx200WifiRxCommands : 0);
+  compactJsonUnsigned(json, first, "lx200WifiTxReplies", bridgeMode == BRIDGE_MODE_WIFI_FULL ? lx200WifiTxReplies : 0);
+  compactJsonBool(json, first, "lx200BtConnected", bluetoothLX200ClientConnected());
+  compactJsonUnsigned(json, first, "lx200BtRxCommands", lx200BtRxCommands);
+  compactJsonUnsigned(json, first, "lx200BtTxReplies", lx200BtTxReplies);
+
+  int dispYear, dispMonth, dispDay, dispHour, dispMinute, dispSecond;
+  currentLocalParts(dispYear, dispMonth, dispDay, dispHour, dispMinute, dispSecond);
+  compactJsonBool(json, first, "timeValid", timeValid);
+  compactJsonString(json, first, "timeSource", timeSourceName(currentTimeSource));
+  compactJsonSigned(json, first, "localYear", dispYear);
+  compactJsonSigned(json, first, "localMonth", dispMonth);
+  compactJsonSigned(json, first, "localDay", dispDay);
+  compactJsonSigned(json, first, "localHour", dispHour);
+  compactJsonSigned(json, first, "localMinute", dispMinute);
+  compactJsonSigned(json, first, "localSecond", dispSecond);
+  compactJsonSigned(json, first, "utcOffsetMinutes", utcOffsetMinutes);
+  compactJsonBool(json, first, "siteValid", siteValid);
+  compactJsonString(json, first, "locationSource", currentLocationSource);
+  compactJsonDouble(json, first, "latitude", siteLatitudeDeg);
+  compactJsonDouble(json, first, "longitude", siteLongitudeDeg);
+  compactJsonBool(json, first, "ntpEnabled", ntpEnabled);
+  compactJsonString(json, first, "ntpServer1", ntpServer1);
+  compactJsonString(json, first, "ntpServer2", ntpServer2);
+  compactJsonString(json, first, "tzRule", tzRule);
+  compactJsonString(json, first, "apSsid", runtimeApSsid());
+  compactJsonString(json, first, "apPass", apPass);
+  compactJsonString(json, first, "apIpConfig", apIp);
+
+  compactJsonUnsigned(json, first, "webPort", HTTP_WEB_PORT);
+  compactJsonUnsigned(json, first, "alpacaPort", bridgeMode == BRIDGE_MODE_WIFI_FULL ? ALPACA_PORT : 0);
+  compactJsonUnsigned(json, first, "alpacaDiscoveryPort", bridgeMode == BRIDGE_MODE_WIFI_FULL ? ALPACA_DISCOVERY_PORT : 0);
+  compactJsonUnsigned(json, first, "lx200Port", bridgeMode == BRIDGE_MODE_WIFI_FULL ? LX200_PORT : 0);
+  compactJsonUnsigned(json, first, "stellariumPort", bridgeMode == BRIDGE_MODE_WIFI_FULL ? STELLARIUM_PORT : 0);
+  compactJsonUnsigned(json, first, "telnetPort", bridgeMode == BRIDGE_MODE_WIFI_FULL ? TELNET_PORT : 0);
+  compactJsonBool(json, first, "telnetEnabled", telnetEnabled);
+  compactJsonString(json, first, "logLevelName", logLevelName(LOG_LEVEL));
+
+  compactJsonBool(json, first, "cacheValid", mountCurrentRaDecValid);
+  compactJsonDouble(json, first, "raDeg", mountCurrentRA_deg);
+  compactJsonDouble(json, first, "decDeg", mountCurrentDec_deg);
+  compactJsonDouble(json, first, "raHours", mountCurrentRA_deg / 15.0);
+  compactJsonBool(json, first, "altAzCacheValid", mountCurrentAltAzValid);
+  compactJsonBool(json, first, "altAzComputed", altAzComputed);
+  compactJsonDouble(json, first, "altDeg", mountCurrentAlt_deg);
+  compactJsonDouble(json, first, "azDeg", mountCurrentAz_deg);
+  compactJsonUnsigned(json, first, "mountCurrentRaDecAgeMs", mountCurrentRaDecValid ? millis() - mountCurrentRaDecMs : 0);
+  compactJsonUnsigned(json, first, "mountCurrentAltAzAgeMs", mountCurrentAltAzValid ? millis() - mountCurrentAltAzMs : 0);
+  compactJsonBool(json, first, "mountBusy", queuedGotoOrSlewActive());
+  compactJsonBool(json, first, "mountAlive", mountAlive());
+  compactJsonBool(json, first, "mountFault", mountCommFault);
+  compactJsonString(json, first, "lastMountFault", lastMountFault);
+  compactJsonUnsigned(json, first, "lastResponseAgeMs", mountLastResponseAge());
+  compactJsonString(json, first, "mountUptime", formatMountUptime());
+
+  compactJsonUnsigned(json, first, "pollIntervalMs", pollIntervalMs);
+  // The scheduler now has one command delay; retain the legacy field for
+  // older UI code without reviving a second polling timer.
+  compactJsonUnsigned(json, first, "idlePollIntervalMs", 0);
+  compactJsonUnsigned(json, first, "commandDelayMs", pollIntervalMs);
+  compactJsonUnsigned(json, first, "pollTimeoutMs", pollTimeoutMs);
+  compactJsonUnsigned(json, first, "gotoTimeoutMs", gotoTimeoutMs);
+  compactJsonBool(json, first, "commandStreamEnabled", commandStreamEnabled);
+  compactJsonUnsigned(json, first, "effectivePollIntervalMs", effectiveMountPollIntervalMs());
+  compactJsonBool(json, first, "positionDemandActive", positionDemandActive());
+  compactJsonUnsigned(json, first, "backgroundPollFailCount", backgroundPollFailCount);
+  compactJsonUnsigned(json, first, "mountPollsStarted", mountPollsStarted);
+  compactJsonUnsigned(json, first, "mountPollsSucceeded", mountPollsSucceeded);
+  compactJsonUnsigned(json, first, "mountPollsDeferredBusy", mountPollsDeferredBusy);
+  compactJsonUnsigned(json, first, "mountPollsMissedDeadline", mountPollsMissedDeadline);
+  compactJsonUnsigned(json, first, "pollSchedulerLatencyCurrentMs", lastPollSchedulerLatencyMs);
+  compactJsonUnsigned(json, first, "pollSchedulerLatencyMaxMs", maxPollSchedulerLatencyMs);
+  compactJsonUnsigned(json, first, "webSelectedRate", webSelectedRateIndex + 1);
+  compactJsonDouble(json, first, "nudgeRate1", nudgeRateDeg[0], 3);
+  compactJsonDouble(json, first, "nudgeRate2", nudgeRateDeg[1], 3);
+  compactJsonDouble(json, first, "nudgeRate3", nudgeRateDeg[2], 3);
+  compactJsonDouble(json, first, "nudgeRate4", nudgeRateDeg[3], 3);
+  compactJsonUnsigned(json, first, "clientThrottleMs", minClientPollIntervalMs);
+  compactJsonDouble(json, first, "safeDecMinDeg", safeDecMinDeg, 3);
+  compactJsonDouble(json, first, "safeDecMaxDeg", safeDecMaxDeg, 3);
+  compactJsonBool(json, first, "safeDecLimitEnabled", false);
+  compactJsonDouble(json, first, "safeAltMinDeg", safeAltMinDeg, 3);
+  compactJsonDouble(json, first, "safeAltMaxDeg", safeAltMaxDeg, 3);
+  compactJsonBool(json, first, "safeAltLimitEnabled", safeAltLimitEnabled);
+  compactJsonBool(json, first, "logAlert", logAlertActive);
+  compactJsonString(json, first, "logAlertText", logAlertText);
+
+  String statusSummary = compactStatusSummary();
+  String systemSummary = compactSystemSummary();
+  compactJsonString(json, first, "statusText", statusSummary);
+  compactJsonString(json, first, "systemText", systemSummary);
+  compactJsonString(json, first, "basicStatusText", statusSummary);
+  compactJsonString(json, first, "basicSystemText", systemSummary);
+  compactJsonString(json, first, "uptime", formatUptime());
+  // Do not call vTaskGetRunTimeStats() from the routine browser route. That
+  // function briefly suspends scheduling and is reserved for explicit health
+  // diagnostics; the UI receives the last sampled value here.
+  char compactCpuLoad[32] = "CPU Load --%";
+#if defined(ESP32)
+  if (webCpuLoadPct >= 0) snprintf(compactCpuLoad, sizeof(compactCpuLoad), "CPU Load %d%%", webCpuLoadPct);
+#endif
+  compactJsonString(json, first, "cpuLoad", compactCpuLoad);
+  compactJsonUnsigned(json, first, "loopLatencyCurrentMs", lastLoopLatencyMs);
+  compactJsonUnsigned(json, first, "loopLatencyMaxMs", maxLoopLatencyMs);
+  compactJsonUnsigned(json, first, "freeHeap", ESP.getFreeHeap());
+#if defined(ESP32)
+  compactJsonUnsigned(json, first, "minFreeHeap", ESP.getMinFreeHeap());
+#endif
+  compactJsonUnsigned(json, first, "largestFreeBlock", largestFreeHeapBytes());
+  json += "}";
+
+  sendNoCacheHeaders();
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Connection", "close");
+  server.send(200, "application/json", json);
+}
+
 
 
 bool syncTimeFromNTP(bool forceLog = true) {
   if (forceLog) {
-    LOG_TIME_I("NTP sync requested: enabled=%d staConnected=%d wifiStatus=%d server1=%s server2=%s tz=%s",
+    LOG_TIME_I("NTP sync scheduled: enabled=%d staConnected=%d wifiStatus=%d server1=%s server2=%s tz=%s",
                ntpEnabled ? 1 : 0,
                (staConnected && WiFi.status() == WL_CONNECTED) ? 1 : 0,
                (int)WiFi.status(),
@@ -823,37 +1294,16 @@ bool syncTimeFromNTP(bool forceLog = true) {
     return false;
   }
 
-  if (forceLog) LOG_TIME_D("NTP configTzTime starting");
+  if (ntpSyncPending) {
+    if (forceLog) LOG_TIME_D("NTP sync already pending");
+    return true;
+  }
+
+  if (forceLog) LOG_TIME_D("NTP configTzTime starting asynchronously");
   configTzTime(tzRule, ntpServer1, ntpServer2);
-
-  struct tm tminfo;
-  if (forceLog) LOG_TIME_T("NTP getLocalTime waiting up to 10000 ms");
-  bool ok = getLocalTime(&tminfo, 10000);
-  if (!ok) {
-    ntpSyncValid = false;
-    if (forceLog) LOG_TIME_W("NTP sync failed: getLocalTime timed out or returned false");
-    return false;
-  }
-
-  localYear = tminfo.tm_year + 1900;
-  localMonth = tminfo.tm_mon + 1;
-  localDay = tminfo.tm_mday;
-  localHour = tminfo.tm_hour;
-  localMinute = tminfo.tm_min;
-  localSecond = tminfo.tm_sec;
-  timeSetMillis = millis();
-  timeValid = true;
-  ntpSyncValid = true;
-  lastNtpSyncMs = millis();
-  markTimeSource(TIME_SRC_NTP);
-
-  if (forceLog) {
-    LOG_TIME_I("NTP sync successful: local=%04d-%02d-%02d %02d:%02d:%02d source=NTP",
-               localYear, localMonth, localDay, localHour, localMinute, localSecond);
-    LOG_TIME_D("NTP state updated: timeValid=%d ntpSyncValid=%d lastNtpSyncMs=%lu",
-               timeValid ? 1 : 0, ntpSyncValid ? 1 : 0, lastNtpSyncMs);
-  }
-
+  ntpSyncPending = true;
+  ntpSyncStartedMs = millis();
+  ntpSyncForceLog = forceLog;
   return true;
 }
 
@@ -862,6 +1312,47 @@ void serviceNtpSync() {
   if (!ntpEnabled || !staConnected || WiFi.status() != WL_CONNECTED) return;
 
   unsigned long now = millis();
+
+  if (ntpSyncPending) {
+    // time()/localtime_r() only inspect the result already maintained by the
+    // SNTP task; unlike getLocalTime(timeout), they do not wait for it.
+    time_t epoch = time(nullptr);
+    if (epoch >= 1700000000) {
+      struct tm tminfo;
+      if (localtime_r(&epoch, &tminfo)) {
+        localYear = tminfo.tm_year + 1900;
+        localMonth = tminfo.tm_mon + 1;
+        localDay = tminfo.tm_mday;
+        localHour = tminfo.tm_hour;
+        localMinute = tminfo.tm_min;
+        localSecond = tminfo.tm_sec;
+        timeSetMillis = millis();
+        timeValid = true;
+        ntpSyncValid = true;
+        lastNtpSyncMs = millis();
+        markTimeSource(TIME_SRC_NTP);
+        if (ntpSyncForceLog) {
+          LOG_TIME_I("NTP sync successful: local=%04d-%02d-%02d %02d:%02d:%02d source=NTP",
+                     localYear, localMonth, localDay, localHour, localMinute, localSecond);
+          LOG_TIME_D("NTP state updated: timeValid=%d ntpSyncValid=%d lastNtpSyncMs=%lu",
+                     timeValid ? 1 : 0, ntpSyncValid ? 1 : 0, lastNtpSyncMs);
+        }
+        ntpSyncPending = false;
+        ntpSyncForceLog = false;
+        return;
+      }
+    }
+
+    if (now - ntpSyncStartedMs >= NTP_SYNC_TIMEOUT_MS) {
+      ntpSyncPending = false;
+      ntpSyncForceLog = false;
+      ntpSyncValid = false;
+      LOG_TIME_W("NTP sync failed: asynchronous wait expired after %lu ms",
+                 NTP_SYNC_TIMEOUT_MS);
+    }
+    return;
+  }
+
   if (!timeValid) {
     if (now - lastAttemptMs > 5000) {
       lastAttemptMs = now;
@@ -915,8 +1406,7 @@ void handleSetModePage() {
     page += F("'>Open previous page</a></p></body></html>");
     webServer->sendHeader("Cache-Control", "no-store");
     webServer->send(200, "text/html", page);
-    delay(900);
-    ESP.restart();
+    scheduleRestart("web mode change to Full WiFi");
     return;
   }
 
@@ -934,8 +1424,7 @@ void handleSetModePage() {
     page += F("'>Open previous page</a></p></body></html>");
     webServer->sendHeader("Cache-Control", "no-store");
     webServer->send(200, "text/html", page);
-    delay(900);
-    ESP.restart();
+    scheduleRestart("web mode change to Bluetooth");
     return;
   }
 
@@ -1098,7 +1587,7 @@ String tinyBtStatusJson() {
   json += "\"lx200BtLastReply\":\"" + jsonEscape(lx200BtLastReply) + "\",";
   json += "\"lx200BtLastUnhandled\":\"" + jsonEscape(lx200BtLastUnhandled) + "\",";
   json += "\"mountCommFault\":" + String(mountCommFault ? "true" : "false") + ",";
-  json += "\"mountBusy\":" + String(mountBusy ? "true" : "false") + ",";
+  json += "\"mountBusy\":" + String(queuedGotoOrSlewActive() ? "true" : "false") + ",";
   json += "\"mountUptime\":\"" + jsonEscape(formatMountUptime()) + "\",";
   json += "\"cpuLoad\":\"" + jsonEscape(sampleWebCpuLoadText()) + "\",";
   json += "\"freeHeap\":" + String(ESP.getFreeHeap());
@@ -1242,17 +1731,42 @@ void serviceTinySetupServer() {
   if (bridgeMode != BRIDGE_MODE_BT_MIN_WEB) return;
   if (!wifiRuntimeEnabled) return;
   if (!bluetoothTinyWebRuntimeEnabled()) return;
-  WiFiClient c = tinySetupServer.available();
-  if (!c) return;
-
-  c.setTimeout(700);
-  String req = c.readStringUntil('\r');
-  c.readStringUntil('\n');
-
-  while (c.connected()) {
-    String h = c.readStringUntil('\n');
-    if (h == "\r" || h.length() == 0) break;
+  WiFiClient &c = tinySetupClient;
+  if (!c || !c.connected()) {
+    if (c) c.stop();
+    WiFiClient candidate = tinySetupServer.accept();
+    if (!candidate) return;
+    tinySetupClient = candidate;
+    tinySetupRequestBuffer = "";
+    tinySetupLastActivityMs = millis();
   }
+
+  uint8_t consumed = 0;
+  while (c.available() && consumed++ < 96) {
+    int value = c.read();
+    if (value < 0) break;
+    tinySetupLastActivityMs = millis();
+    if (tinySetupRequestBuffer.length() < 2048) tinySetupRequestBuffer += (char)value;
+  }
+
+  if (tinySetupRequestBuffer.length() == 0) {
+    if (!c.connected() || millis() - tinySetupLastActivityMs >= TINY_SETUP_REQUEST_IDLE_MS) c.stop();
+    return;
+  }
+
+  int headerEnd = tinySetupRequestBuffer.indexOf("\r\n\r\n");
+  if (headerEnd < 0) headerEnd = tinySetupRequestBuffer.indexOf("\n\n");
+  if (headerEnd < 0) {
+    if (!c.connected() || millis() - tinySetupLastActivityMs >= TINY_SETUP_REQUEST_IDLE_MS) {
+      c.stop();
+      tinySetupRequestBuffer = "";
+    }
+    return;
+  }
+
+  String req = tinySetupRequestBuffer.substring(0, tinySetupRequestBuffer.indexOf('\n'));
+  req.trim();
+  tinySetupRequestBuffer = "";
 
   String tinyPath = "/";
   int tinySp1 = req.indexOf(' ');
@@ -1330,8 +1844,7 @@ void serviceTinySetupServer() {
     page += F("'>Open main UI</a></p></body></html>");
     tinySetupSendHtml(c, page);
     c.stop();
-    delay(900);
-    ESP.restart();
+    scheduleRestart("BT tiny web mode change to Full WiFi");
     return;
   }
 
@@ -1419,8 +1932,7 @@ void serviceTinySetupServer() {
       page += F("</body></html>");
       tinySetupSendHtml(c, page);
       c.stop();
-      delay(900);
-      ESP.restart();
+      scheduleRestart("BT tiny WiFi settings change");
       return;
     } else {
       String page = F("<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body><h2>Save failed</h2><p>");
@@ -1436,12 +1948,25 @@ void serviceTinySetupServer() {
     String ret = tinyReturnUrlFromRequest(req);
     tinySetupSendHtml(c, tinyRebootRedirectPage("Rebooting", ret));
     c.stop();
-    delay(900);
-    ESP.restart();
+    scheduleRestart("BT tiny web reboot");
     return;
   }
 
-  tinySetupSendHtml(c, tinySetupPage());
+  String page = F(
+    "<!doctype html><html><body>"
+    "<h2>NexStar Bluetooth Web Test</h2>"
+    "<p>Tiny page loaded successfully.</p>"
+    "</body></html>"
+  );
+
+  LOG_WEB_I(
+    "BT minimal test page: len=%u freeHeap=%u minFreeHeap=%u",
+    (unsigned)page.length(),
+    (unsigned)ESP.getFreeHeap(),
+    (unsigned)ESP.getMinFreeHeap()
+  );
+
+  tinySetupSendHtml(c, page);
   c.stop();
 #endif
 }
@@ -1457,7 +1982,7 @@ void handleSetBtPollPage() {
   resetMountPollScheduler();
   bool saved = savePersistentSettings();
 
-  String msg = String("Mount poll interval set to ") + String(pollIntervalMs) + " ms";
+  String msg = String("Command delay set to ") + String(pollIntervalMs) + " ms";
   if (!saved) msg += " (save failed)";
 
   if (wantsAjax()) {
@@ -1501,16 +2026,19 @@ void sendWebPage() {
 
   server.sendContent(F("<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><meta http-equiv='Cache-Control' content='no-store, no-cache, must-revalidate, max-age=0'><meta http-equiv='Pragma' content='no-cache'><meta http-equiv='Expires' content='0'><title>NexStar Converter</title>"));
   server.sendContent(F("<style>body{font-family:Arial,Helvetica,sans-serif;background:#0b1020;color:#edf2ff;margin:0;padding:10px;font-size:var(--ui-scale,16px)}.topbar{position:sticky;top:0;z-index:2;background:#080d1a;border:1px solid #2b3654;border-radius:12px;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px;box-shadow:0 1px 3px #0006}.scaleCtl{margin-left:auto;display:flex;align-items:center;gap:6px;background:#101729;border:1px solid #2b3654;border-radius:10px;padding:4px 6px;white-space:nowrap;flex-wrap:nowrap}.scaleCtl button{min-width:2em;padding:.25em .5em}.scaleCtl span{display:inline-block;min-width:2.7em;text-align:center;font-size:.95em}h2{margin:4px 0 10px}.topbar h2{font-size:18px;margin:0;font-weight:700}h3{margin:4px 0 8px}button,input,select{font-size:1em;margin:.2em;padding:.48em .55em;max-width:100%;box-sizing:border-box}input{width:120px;max-width:95%;border:1px solid #2b3654;background:#0a1122;color:#edf2ff;border-radius:8px}select{border:1px solid #2b3654;background:#0a1122;color:#edf2ff;border-radius:8px;color-scheme:dark;-webkit-appearance:auto;appearance:auto}select option{background:#0a1122;color:#edf2ff}select option:disabled{color:#7f899f!important;background:#101729!important}select option:checked{background:#174b80;color:#fff}input:focus,select:focus{outline:2px solid #4aa3ff;border-color:#4aa3ff}button{border-radius:9px;border:1px solid #2b3654;background:#1b2742;color:#edf2ff;font-weight:700;cursor:pointer}.quick{font-size:.9em;background:#151c2f;border:1px solid #2b3654;border-radius:12px;padding:8px;margin:8px 0;box-shadow:0 1px 3px #0006}.tabs{display:flex;gap:6px;overflow-x:auto;margin:8px 0 12px}.tabs button{white-space:nowrap;padding:8px 11px;background:#1b2742;border-color:#2b3654}.tabs button.active{background:#174b80;color:#edf2ff;font-weight:bold;border-color:#2b72b9}.tab{display:none}.tab.active{display:block}.grid{display:block}.tab .card{margin-bottom:10px}.card{background:#151c2f;padding:14px;border-radius:12px;border:1px solid #2b3654;min-width:0;box-shadow:0 1px 3px #0006}.row{display:flex;flex-wrap:wrap;align-items:center;gap:4px}.formrow{display:grid;grid-template-columns:150px minmax(0,1fr);gap:10px 12px;align-items:center;margin:9px 0}.formrow label{color:#a9b4cf;font-weight:bold;text-align:left}.formrow input,.formrow select{width:100%;max-width:100%;margin:0}.hint{font-size:13px;color:#a9b4cf;margin:8px 0 0 162px;line-height:1.35}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.pad{text-align:center}.pad button{min-width:5.5em;min-height:3.25em;font-size:1.15em}pre{background:#080d1a;color:#8dffba;border:1px solid #2b3654;padding:8px;overflow:auto;white-space:pre-wrap;border-radius:8px;min-height:260px}.small{font-size:13px;color:#a9b4cf}.msg{padding:6px;border-radius:8px;background:#101729;color:#edf2ff;border:1px solid #2b3654;margin:5px 0;min-height:18px}.ok{color:#8dffba}.bad{color:#ff8d8d}.health{font-size:18px;font-weight:bold;padding:8px;border-radius:8px;margin-bottom:6px;background:#101729;border:1px solid #2b3654}.alive{border-color:#8dffba!important}.busy{border-color:#ffcc66!important}.idle{border-color:#2b3654!important}.fault{border-color:#ff0000!important;animation:flash .7s infinite}@keyframes flash{0%{border-color:#ff0000}50%{border-color:#550000}100%{border-color:#ff0000}}@media (max-width:699px){.topbar{flex-wrap:wrap}.scaleCtl{margin-left:0;width:100%;max-width:100%;overflow-x:auto;box-sizing:border-box}.tabs{max-width:100%;box-sizing:border-box}.grid{grid-template-columns:1fr}.card{width:100%;box-sizing:border-box}.row{display:block}.formrow{grid-template-columns:1fr}.formrow label{text-align:left}.hint{margin-left:0}.row button,.row select{display:block;width:100%;margin:6px 0}.pad button{min-width:72px}.msg,pre{max-width:100%;overflow:auto}}@media (min-width:700px){.grid{display:block}.tab.active{display:grid;grid-template-columns:1fr 1fr;gap:10px}.status{grid-column:auto}.logs{grid-column:auto}.tab .card{margin-bottom:0}}@media (min-width:1100px){.tab.active{grid-template-columns:1fr 1fr 1fr}}.logAlert{font-weight:bold;color:#ffcc00;animation:blinkAlert 1s step-start infinite;cursor:pointer}.logAlert.off{display:none}@keyframes blinkAlert{50%{opacity:0}}.catBtns button{margin:4px}.catInfo{font-size:.9em;background:#101729;padding:6px;border-radius:8px;margin:6px 0;display:block;width:100%;box-sizing:border-box;border:1px solid #2b3654;color:#edf2ff;line-height:1.35}.dark .catInfo{background:#101729}.logs pre{height:360px;overflow-y:auto;scroll-behavior:auto}.loggrid{display:grid;grid-template-columns:repeat(3,minmax(150px,1fr));gap:8px 18px;align-items:center;margin:8px 0}.loggrid label{display:grid;grid-template-columns:22px 1fr;align-items:center;column-gap:6px;margin:0;white-space:nowrap}.loggrid input[type=checkbox]{margin:0;width:18px;height:18px;justify-self:start}@media(max-width:520px){.loggrid{grid-template-columns:repeat(2,minmax(130px,1fr))}}.themeLight{background:#f3f5f8!important;color:#172033!important}.themeLight .topbar{background:#fff!important;border-color:#bcc5d2!important;box-shadow:0 1px 4px #0002}.themeLight .scaleCtl,.themeLight .quick,.themeLight .card,.themeLight .msg,.themeLight .health,.themeLight .catInfo{background:#fff!important;color:#172033!important;border-color:#bcc5d2!important;box-shadow:0 1px 3px #0002}.themeLight input,.themeLight select,.themeLight pre{background:#f8fafc!important;color:#172033!important;border-color:#aab4c2!important}.themeLight select{color-scheme:light!important}.themeLight select option{background:#f8fafc!important;color:#172033!important}.themeLight select option:disabled{background:#eef1f5!important;color:#8993a3!important}.themeLight select option:checked{background:#1769aa!important;color:#fff!important}.themeLight button,.themeLight .tabs button,.themeLight .badge{background:#e5eaf1!important;color:#172033!important;border-color:#aab4c2!important}.themeLight .tabs button.active{background:#1769aa!important;color:#fff!important;border-color:#12568c!important}.themeLight .formrow label,.themeLight .hint,.themeLight .small{color:#4b5668!important}.themeLight pre{color:#163b22!important}.themeNight{background:#050000!important;color:#ff3a3a!important}.themeNight *{text-shadow:none!important}.themeNight .topbar{background:#100000!important;border-color:#5a0000!important;box-shadow:none!important}.themeNight .scaleCtl,.themeNight .quick,.themeNight .card,.themeNight .msg,.themeNight .health,.themeNight .catInfo{background:#100000!important;color:#ff3a3a!important;border-color:#5a0000!important;box-shadow:none!important}.themeNight input,.themeNight select,.themeNight pre{background:#050000!important;color:#ff3a3a!important;border-color:#650000!important}.themeNight select{color-scheme:dark!important}.themeNight select option{background:#050000!important;color:#ff3a3a!important}.themeNight select option:disabled{background:#100000!important;color:#7f2020!important}.themeNight select option:checked{background:#5a0000!important;color:#ff7070!important}.themeNight button,.themeNight .tabs button,.themeNight .badge{background:#260000!important;color:#ff4a4a!important;border-color:#750000!important}.themeNight button:hover{background:#3a0000!important}.themeNight .tabs button.active{background:#5a0000!important;color:#ff7070!important;border-color:#a00000!important}.themeNight .formrow label,.themeNight .hint,.themeNight .small,.themeNight .ok,.themeNight .bad{color:#ff3a3a!important}.themeNight .alive,.themeNight .busy,.themeNight .idle,.themeNight .fault{border-color:#8a0000!important}.themeNight .logAlert{color:#ff3a3a!important}.nightBtn.active{background:#7a0000!important;color:#ffb0b0!important;border-color:#ff3030!important}.statusModeBtn.active{border-color:var(--accent)!important}.themeChoice{display:flex;gap:8px;flex-wrap:wrap}.themeChoice button.active{outline:2px solid #4aa3ff}.themeNight .themeChoice button.active{outline-color:#ff3030}.themeLight .themeChoice button.active{outline-color:#1769aa}.statusPair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;grid-column:1/-1}.statusPair>.card{margin-bottom:0}@media(max-width:760px){.statusPair{grid-template-columns:1fr}}input[type=checkbox]{accent-color:#1769aa}.themeDark input[type=checkbox]{accent-color:#4aa3ff}.themeLight input[type=checkbox]{accent-color:#1769aa}.themeNight input[type=checkbox]{accent-color:#d40000!important;filter:brightness(.9) saturate(1.4)}.themeNight input[type=checkbox]:checked{accent-color:#ff2020!important}</style>"));
+  server.sendContent(F("<style>#logAlert{display:none!important;animation:none!important}</style>"));
   server.sendContent(F("<script>"));
+  // Track legacy timers so the UI can consolidate status refreshes.
+  server.sendContent(F("window.__nxIntervals=[];window.__nxSetInterval=window.setInterval;window.setInterval=function(fn,ms){var id=window.__nxSetInterval(fn,ms);window.__nxIntervals.push({id:id,fn:fn,ms:ms});return id};"));
   server.sendContent(F("const FW_VERSION='"));
   server.sendContent(FW_VERSION);
   server.sendContent(F("';let busy=false,uiScale=parseFloat(localStorage.getItem('uiScale')||'1'),baseTheme=localStorage.getItem('baseTheme')||'dark',nightMode=localStorage.getItem('nightMode')==='1',statusAdvanced=localStorage.getItem('statusAdvanced')==='1';function id(x){return document.getElementById(x)}function enc(v){return encodeURIComponent(v)}function cb(u){return u+(u.includes('?')?'&':'?')+'fw='+enc(FW_VERSION)+'&t='+Date.now()}function setMsg(n,t,c){let e=id(n);if(e){e.textContent=t;e.className='msg '+(c||'')}}function applyScale(){document.documentElement.style.setProperty('--ui-scale',(16*uiScale)+'px');let e=id('scalePct');if(e)e.textContent=Math.round(uiScale*100)+'%';localStorage.setItem('uiScale',uiScale.toFixed(2))}function scaleUi(d){uiScale=Math.max(0.7,Math.min(1.6,uiScale+d));applyScale()}function resetScale(){uiScale=1;applyScale()}function applyTheme(){document.body.classList.remove('themeLight','themeDark','themeNight');document.body.classList.add(nightMode?'themeNight':(baseTheme==='light'?'themeLight':'themeDark'));let cs=(!nightMode&&baseTheme==='light')?'light':'dark';document.documentElement.style.colorScheme=cs;document.querySelectorAll('select').forEach(e=>{e.style.colorScheme=cs});let nb=id('nightModeBtn');if(nb){nb.classList.toggle('active',nightMode);nb.textContent='Red'}let lb=id('themeLightBtn'),db=id('themeDarkBtn');if(lb)lb.classList.toggle('active',baseTheme==='light');if(db)db.classList.toggle('active',baseTheme==='dark')}function setBaseTheme(t){baseTheme=(t==='light')?'light':'dark';nightMode=false;localStorage.setItem('baseTheme',baseTheme);localStorage.setItem('nightMode','0');applyTheme()}function toggleNightMode(){nightMode=!nightMode;localStorage.setItem('nightMode',nightMode?'1':'0');applyTheme()}function applyStatusMode(){let a=id('statusAdvancedWrap'),b=id('statusBasicWrap'),btn=id('statusModeBtn');if(a)a.style.display=statusAdvanced?'grid':'none';if(b)b.style.display=statusAdvanced?'none':'grid';if(btn){btn.textContent=statusAdvanced?'Basic':'Advanced';btn.classList.toggle('active',statusAdvanced)}}function toggleStatusMode(){statusAdvanced=!statusAdvanced;localStorage.setItem('statusAdvanced',statusAdvanced?'1':'0');applyStatusMode()}function showTab(n){document.querySelectorAll('.tab').forEach(e=>e.classList.remove('active'));document.querySelectorAll('.tabs button').forEach(e=>e.classList.remove('active'));let t=id('tab_'+n);if(t)t.classList.add('active');let b=id('btn_'+n);if(b)b.classList.add('active');localStorage.setItem('activeTab',n)}function restoreTab(){showTab(localStorage.getItem('activeTab')||'control')}async function getText(u){let r=await fetch(cb(u),{cache:'no-store'});return await r.text()}async function getJson(u){let r=await fetch(cb(u),{cache:'no-store'});let t=await r.text();try{return JSON.parse(t)}catch(e){return {ok:r.ok,message:t||'OK'}}}async function jsonAction(url,msg,onOk,jsName){if(busy)return;busy=true;let el=id(msg);if(el){el.textContent='Working...';el.className='msg'}try{let full=url+(url.includes('?')?'&':'?')+'ajax=1';if(jsName)full+='&js='+enc(jsName);let j=await getJson(full);if(j.ok&&url.startsWith('/set_manual_site_time'))clearSiteDirty();if(j.ok&&url.startsWith('/setrates'))clearRateDirty();if(j.ok&&onOk)onOk();if(el){el.textContent=j.message||'OK';el.className='msg '+(j.ok?'ok':'bad')}if(j.ok&&j.redirectUrl){let d=Number(j.redirectDelayMs||1200);setTimeout(()=>{window.location.href=j.redirectUrl},d);busy=false;return}}catch(e){if(el){el.textContent='Request failed';el.className='msg bad'}}busy=false;setTimeout(updateNow,500)}"));
-  server.sendContent(F("function setLog(l){setVal('logLevelSel',l);applyLogSettings()}function clearLogs(){let lb=id('logBox');if(lb)lb.textContent='';jsonAction('/clearlogs','logsMsg',function(){updateNow()},'clearLogs')}function clearLogAlert(){jsonAction('/clearlogalert','logsMsg',function(){updateNow()},'clearLogAlert')}function setRate(){jsonAction('/setwebrate?rate='+enc(id('rateSel').value),'mainMsg',null,'setRate')}function nudge(d){jsonAction('/webnudge?dir='+enc(d),'mainMsg',null,'nudge')}function readRaDec(){jsonAction('/getradecweb','gotoMsg',function(){setTimeout(updateNow,700);setTimeout(function(){updateNow();loadCurrentRaDecTarget()},1600)},'readRaDec')}function readAltAz(){jsonAction('/getaltazweb','altazMsg',function(){setTimeout(updateNow,700);setTimeout(function(){updateNow();loadCurrentAltAzTarget()},1600)},'readAltAz')}function startupReadAltAz(){fetch('/getaltazweb').then(()=>{setTimeout(updateNow,900);setTimeout(function(){if(!targetsInitialized&&lastStatus){setTargetRaDec(lastStatus.raHours,lastStatus.decDeg);setTargetAltAz(lastStatus.altDeg,lastStatus.azDeg);targetsInitialized=true}},1800)}).catch(()=>{})}"));
+  server.sendContent(F("function setLog(l){setVal('logLevelSel',l);applyLogSettings()}function clearLogs(){let lb=id('logBox');if(lb)lb.textContent='';jsonAction('/clearlogs','logsMsg',function(){updateNow()},'clearLogs')}function clearLogAlert(){jsonAction('/clearlogalert','logsMsg',function(){updateNow()},'clearLogAlert')}function setRate(){jsonAction('/setwebrate?rate='+enc(id('rateSel').value),'mainMsg',null,'setRate')}function nudge(d){jsonAction('/webnudge?dir='+enc(d),'mainMsg',null,'nudge')}function readRaDec(){jsonAction('/getradecweb','gotoMsg',function(){setTimeout(updateNow,700);setTimeout(function(){updateNow();loadCurrentRaDecTarget()},1600)},'readRaDec')}function readAltAz(){jsonAction('/getaltazweb','altazMsg',function(){setTimeout(updateNow,700);setTimeout(function(){updateNow();loadCurrentAltAzTarget()},1600)},'readAltAz')}function syncControlRaDec(){let ra=Number(id('ra_hours').value),dec=Number(id('dec_deg').value);if(!isFinite(ra)||ra<0||ra>=24||!isFinite(dec)||dec<-90||dec>90){setMsg('gotoMsg','Enter a valid target RA/Dec before Sync','bad');return}jsonAction('/alignment_action?action=sync&ra_hours='+enc(ra)+'&dec_deg='+enc(dec),'gotoMsg',function(){setTimeout(updateNow,500)},'controlSyncRaDec')}function syncControlAltAz(){let alt=Number(id('alt_deg').value),az=Number(id('az_deg').value);if(!isFinite(alt)||alt<-90||alt>90||!isFinite(az)||az<0||az>=360){setMsg('altazMsg','Enter a valid target Alt/Az before Sync','bad');return}jsonAction('/alignment_action?action=sync_altaz&alt_deg='+enc(alt)+'&az_deg='+enc(az),'altazMsg',function(){setTimeout(updateNow,500)},'controlSyncAltAz')}function startupReadAltAz(){fetch('/getaltazweb').then(()=>{setTimeout(updateNow,900);setTimeout(function(){if(!targetsInitialized&&lastStatus){setTargetRaDec(lastStatus.raHours,lastStatus.decDeg);setTargetAltAz(lastStatus.altDeg,lastStatus.azDeg);targetsInitialized=true}},1800)}).catch(()=>{})}"));
   server.sendContent(F("function julianFromStatus(){if(!lastStatus)return NaN;let ms=Date.UTC(lastStatus.localYear,lastStatus.localMonth-1,lastStatus.localDay,lastStatus.localHour,lastStatus.localMinute,lastStatus.localSecond)-Number(lastStatus.utcOffsetMinutes||0)*60000;return ms/86400000+2440587.5}function lstHours(){let jd=julianFromStatus();if(!isFinite(jd)||!lastStatus)return NaN;let T=(jd-2451545.0)/36525.0;let gmst=280.46061837+360.98564736629*(jd-2451545.0)+0.000387933*T*T-T*T*T/38710000.0;let lst=(gmst+Number(lastStatus.longitude))/15.0;lst=lst%24;if(lst<0)lst+=24;return lst}function radecToAltDeg(raHours,decDeg){if(!lastStatus||!lastStatus.siteValid||!lastStatus.timeValid)return NaN;let lat=Number(lastStatus.latitude)*Math.PI/180,dec=Number(decDeg)*Math.PI/180,ha=(lstHours()-Number(raHours))*15*Math.PI/180;let s=Math.sin(dec)*Math.sin(lat)+Math.cos(dec)*Math.cos(lat)*Math.cos(ha);return Math.asin(Math.max(-1,Math.min(1,s)))*180/Math.PI}function confirmAboveHorizonRaDec(ra,dec,msg){let alt=radecToAltDeg(ra,dec);if(!isFinite(alt)){setMsg(msg,'Cannot verify horizon: valid site/time required','bad');return false}if(alt<0){setMsg(msg,'Blocked by horizon safety: target Alt '+alt.toFixed(2)+' deg','bad');return false}let cb=id('alt_limit_enable');if(cb&&cb.checked){let mn=Number(id('alt_min').value),mx=Number(id('alt_max').value);if(isFinite(mn)&&isFinite(mx)&&mn<mx&&(alt<mn||alt>mx)){setMsg(msg,'Blocked by Alt limit: '+alt.toFixed(2)+' deg allowed '+mn.toFixed(2)+' to '+mx.toFixed(2),'bad');return false}}return true}function confirmAboveHorizonAltAz(alt,msg){let a=Number(alt);if(!isFinite(a)){setMsg(msg,'Invalid target altitude','bad');return false}if(a<0){setMsg(msg,'Blocked by horizon safety: target Alt '+a.toFixed(2)+' deg','bad');return false}let enabled=false,mn=0,mx=90;let cb=id('alt_limit_enable'),mi=id('alt_min'),ma=id('alt_max');if(cb){enabled=cb.checked;mn=Number(mi?mi.value:0);mx=Number(ma?ma.value:90)}else if(lastStatus){enabled=!!lastStatus.safeAltLimitEnabled;mn=Number(lastStatus.safeAltMinDeg);mx=Number(lastStatus.safeAltMaxDeg)}if(enabled){if(!isFinite(mn)||!isFinite(mx)||mn>=mx){setMsg(msg,'Invalid Alt safety limits','bad');return false}if(a<mn||a>mx){setMsg(msg,'Blocked by Alt limit: '+a.toFixed(2)+' deg allowed '+mn.toFixed(2)+' to '+mx.toFixed(2),'bad');return false}}return true}function confirmSafeDec(dec,msg){return true}function gotoRaDec(){let ra=Number(id('ra_hours').value),dec=Number(id('dec_deg').value);if(!isFinite(ra)||ra<0||ra>=24){setMsg('gotoMsg','RA must be from 0 up to, but not including, 24 hours','bad');return}if(!isFinite(dec)||dec<-90||dec>90){setMsg('gotoMsg','Declination must be from -90 to +90 degrees','bad');return}if(!confirmAboveHorizonRaDec(ra,dec,'gotoMsg'))return;jsonAction('/webgoto_radec?ra_hours='+enc(ra)+'&dec_deg='+enc(dec),'gotoMsg',function(){setTimeout(updateNow,1200)},'gotoRaDec')}function gotoAltAz(){let alt=Number(id('alt_deg').value),az=Number(id('az_deg').value);if(!isFinite(alt)||alt<-90||alt>90){setMsg('altazMsg','Altitude must be from -90 to +90 degrees','bad');return}if(!isFinite(az)||az<0||az>=360){setMsg('altazMsg','Azimuth must be from 0 up to, but not including, 360 degrees','bad');return}if(!confirmAboveHorizonAltAz(alt,'altazMsg'))return;jsonAction('/webgoto_altaz?alt_deg='+enc(alt)+'&az_deg='+enc(az),'altazMsg',function(){setTimeout(updateNow,1200)},'gotoAltAz')}"));
   server.sendContent(F("function saveAltLimits(){let en=id('alt_limit_enable').checked?1:0;jsonAction('/setaltlimits?enabled='+en+'&min='+enc(id('alt_min').value)+'&max='+enc(id('alt_max').value),'altLimitMsg',function(){clearFieldsDirty(['alt_limit_enable','alt_min','alt_max']);setTimeout(updateNow,300)},'saveAltLimits')}function saveDecLimits(){let en=id('dec_limit_enable').checked?1:0;jsonAction('/setdeclimits?enabled='+en+'&min='+enc(id('dec_min').value)+'&max='+enc(id('dec_max').value),'decLimitMsg',function(){clearFieldsDirty(['dec_limit_enable','dec_min','dec_max']);setTimeout(updateNow,300)},'saveDecLimits')}function saveRates(){jsonAction('/setrates?r1='+enc(id('r1').value)+'&r2='+enc(id('r2').value)+'&r3='+enc(id('r3').value)+'&r4='+enc(id('r4').value),'settingsMsg',null,'saveRates')}function resetRates(){jsonAction('/resetrates','settingsMsg',null,'resetRates')}"));
   server.sendContent(F("function saveManualSiteTime(){jsonAction('/set_manual_site_time?lat='+enc(id('lat').value)+'&lon='+enc(id('lon').value)+'&offset='+enc(id('offset').value)+'&year='+enc(id('year').value)+'&month='+enc(id('month').value)+'&day='+enc(id('day').value)+'&hour='+enc(id('hour').value)+'&minute='+enc(id('minute').value)+'&second='+enc(id('second').value)+'&poll='+enc(id('poll').value)+'&idlepoll='+enc(id('idlepoll').value)+'&throttle='+enc(id('throttle').value),'siteMsg',null,'saveManualSiteTime')}function startHttpsTimeLocation(){setMsg('siteMsg','Starting GPS Sync HTTPS server...','ok');let ret=location.href;fetch(cb('/start_https?json=1&return='+enc(ret)),{cache:'no-store'}).then(r=>r.text()).then(t=>{let j=null;try{j=JSON.parse(t)}catch(e){throw new Error('bad GPS Sync response: '+t.slice(0,80))}if(j.ok&&j.url){setMsg('siteMsg','Opening GPS Sync HTTPS page. Accept the certificate warning if shown.','ok');setTimeout(()=>{location.href=j.url},700)}else setMsg('siteMsg',j.error||'GPS Sync start failed','bad')}).catch(e=>setMsg('siteMsg','GPS Sync start failed: '+e,'bad'))}"));
   server.sendContent(F("function clearSavedSite(){jsonAction('/clearsettings','siteMsg',function(){clearFieldsDirty(['lat','lon','offset','year','month','day','hour','minute','second','poll','idlepoll','throttle']);setTimeout(updateNow,500)},'clearSavedSite')}function saveWifi(){jsonAction('/setwifi?ssid='+enc(id('wifi_ssid').value)+'&pass='+enc(id('wifi_pass').value),'wifiMsg',function(){clearFieldsDirty(['wifi_ssid','wifi_pass']);setTimeout(updateNow,500)},'saveWifi')}function clearWifi(){jsonAction('/clearwifi','wifiMsg',function(){clearFieldsDirty(['wifi_ssid','wifi_pass']);setTimeout(updateNow,500)},'clearWifi')}function saveAp(){jsonAction('/setap?ap_ssid='+enc(id('ap_ssid').value)+'&ap_pass='+enc(id('ap_pass').value)+'&ap_ip='+enc(id('ap_ip').value)+'&lx200_port='+enc(id('lx200_port').value)+'&stellarium_port='+enc(id('stellarium_port').value),'apMsg',function(){clearFieldsDirty(['ap_ssid','ap_pass','ap_ip','lx200_port','stellarium_port']);setTimeout(updateNow,500)},'saveAp')}function saveConnCfg(){jsonAction('/setap?ap_ssid='+enc(id('ap_ssid').value)+'&ap_pass='+enc(id('ap_pass').value)+'&ap_ip='+enc(id('ap_ip').value)+'&lx200_port='+enc(id('lx200_port').value)+'&stellarium_port='+enc(id('stellarium_port').value)+'&telnet_port='+enc(id('telnet_port').value)+'&telnet_pass='+enc(id('telnet_pass').value)+'&return='+enc(location.href),'connCfgMsg',function(){clearFieldsDirty(['lx200_port','stellarium_port','telnet_port','telnet_pass']);setTimeout(updateNow,500)},'saveConnCfg')}function defaultConnCfg(){jsonAction('/setup_action?name=Connection%20Defaults','connCfgMsg',null,'defaultConnCfg');setVal('web_port',80);setVal('alpaca_port',11111);setVal('alpaca_discovery_port',32227);setVal('lx200_port',4030);setVal('stellarium_port',10001);setVal('telnet_port',23);setVal('telnet_pass','nexstar');setMsg('connCfgMsg','Default server port values loaded. Click Save Server Config to apply.','ok')}function saveNtp(){let en=id('ntp_enable').checked?1:0;jsonAction('/setntp?enabled='+en+'&server1='+enc(id('ntp1').value)+'&server2='+enc(id('ntp2').value)+'&tz='+enc(id('tzrule').value),'ntpMsg',function(){clearFieldsDirty(['ntp_enable','ntp1','ntp2','tzrule']);setTimeout(updateNow,300)},'saveNtp')}function syncNtp(){jsonAction('/syncntp','ntpMsg',null,'syncNtp')}function fetchIpLoc(){jsonAction('/fetch_ip_location','ipLocMsg',function(){setTimeout(updateNow,500)},'fetchIpLoc')}function useIpLoc(){jsonAction('/use_ip_location','ipLocMsg',function(){setTimeout(updateNow,500)},'useIpLoc')}"));
-  server.sendContent(F("const catDSO=[{id:'M1',n:'Crab Nebula',ra:5.57556,dec:22.0145},{id:'M2',n:'Globular Cluster Aquarius',ra:21.5575,dec:-0.8233},{id:'M3',n:'Globular Cluster Canes Venatici',ra:13.7032,dec:28.3773},{id:'M5',n:'Globular Cluster Serpens',ra:15.3092,dec:2.2810},{id:'M8',n:'Lagoon Nebula',ra:18.0602,dec:-24.3867},{id:'M11',n:'Wild Duck Cluster',ra:18.8512,dec:-6.2700},{id:'M13',n:'Hercules Globular Cluster',ra:16.6949,dec:36.4613},{id:'M15',n:'Pegasus Globular Cluster',ra:21.5006,dec:12.2870},{id:'M16',n:'Eagle Nebula',ra:18.3122,dec:-13.8067},{id:'M17',n:'Omega/Swan Nebula',ra:18.3464,dec:-16.1767},{id:'M20',n:'Trifid Nebula',ra:18.0383,dec:-23.0300},{id:'M22',n:'Sagittarius Cluster',ra:18.6067,dec:-23.9047},{id:'M27',n:'Dumbbell Nebula',ra:19.9934,dec:22.7210},{id:'M31',n:'Andromeda Galaxy',ra:0.7123,dec:41.2692},{id:'M32',n:'Andromeda Companion',ra:0.7116,dec:40.8653},{id:'M33',n:'Triangulum Galaxy',ra:1.5641,dec:30.6602},{id:'M35',n:'Gemini Open Cluster',ra:6.1514,dec:24.3333},{id:'M36',n:'Auriga Open Cluster',ra:5.6025,dec:34.1408},{id:'M37',n:'Auriga Open Cluster',ra:5.8717,dec:32.5533},{id:'M38',n:'Auriga Open Cluster',ra:5.4786,dec:35.8550},{id:'M41',n:'Canis Major Open Cluster',ra:6.7667,dec:-20.7567},{id:'M42',n:'Orion Nebula',ra:5.5881,dec:-5.3911},{id:'M43',n:'De Mairan Nebula',ra:5.5933,dec:-5.2778},{id:'M44',n:'Beehive Cluster',ra:8.6665,dec:19.6667},{id:'M45',n:'Pleiades',ra:3.7900,dec:24.1167},{id:'M46',n:'Puppis Open Cluster',ra:7.6962,dec:-14.8100},{id:'M47',n:'Puppis Open Cluster',ra:7.6097,dec:-14.5000},{id:'M51',n:'Whirlpool Galaxy',ra:13.4979,dec:47.1952},{id:'M53',n:'Coma Globular Cluster',ra:13.2154,dec:18.1682},{id:'M57',n:'Ring Nebula',ra:18.8931,dec:33.0292},{id:'M64',n:'Black Eye Galaxy',ra:12.9455,dec:21.6827},{id:'M65',n:'Leo Triplet Galaxy',ra:11.3155,dec:13.0922},{id:'M66',n:'Leo Triplet Galaxy',ra:11.3375,dec:12.9915},{id:'M67',n:'Cancer Open Cluster',ra:8.8500,dec:11.8167},{id:'M78',n:'Orion Reflection Nebula',ra:5.7794,dec:0.0792},{id:'M81',n:'Bode Galaxy',ra:9.9259,dec:69.0653},{id:'M82',n:'Cigar Galaxy',ra:9.9312,dec:69.6797},{id:'M92',n:'Hercules Globular Cluster',ra:17.2854,dec:43.1365},{id:'M97',n:'Owl Nebula',ra:11.2466,dec:55.0190},{id:'M101',n:'Pinwheel Galaxy',ra:14.0535,dec:54.3489},{id:'M104',n:'Sombrero Galaxy',ra:12.6665,dec:-11.6231},{id:'M106',n:'Canes Venatici Galaxy',ra:12.3160,dec:47.3037},{id:'M108',n:'Surfboard Galaxy',ra:11.1919,dec:55.6741},{id:'M109',n:'Barred Spiral Galaxy',ra:11.9598,dec:53.3745},{id:'NGC457',n:'Owl/ET Cluster',ra:1.3208,dec:58.2900},{id:'NGC869',n:'Double Cluster h Persei',ra:2.3167,dec:57.1333},{id:'NGC884',n:'Double Cluster chi Persei',ra:2.3667,dec:57.1500},{id:'NGC7000',n:'North America Nebula',ra:20.9800,dec:44.3333},{id:'NGC6960',n:'Veil Nebula West',ra:20.7600,dec:30.7200},{id:'NGC6992',n:'Veil Nebula East',ra:20.9400,dec:31.7200},{id:'M4',n:'Cat Eye Globular Cluster',ra:16.3931,dec:-26.5258},{id:'M6',n:'Butterfly Cluster',ra:17.6725,dec:-32.2533},{id:'M7',n:'Ptolemy Cluster',ra:17.8975,dec:-34.7928},{id:'M10',n:'Globular Cluster Ophiuchus',ra:16.9525,dec:-4.1003},{id:'M12',n:'Globular Cluster Ophiuchus',ra:16.7873,dec:-1.9485},{id:'M34',n:'Perseus Open Cluster',ra:2.7000,dec:42.7833},{id:'M50',n:'Heart-Shaped Cluster',ra:7.0533,dec:-8.3378},{id:'M52',n:'Cassiopeia Open Cluster',ra:23.4058,dec:61.5933},{id:'M63',n:'Sunflower Galaxy',ra:13.2637,dec:42.0294},{id:'M76',n:'Little Dumbbell Nebula',ra:1.7050,dec:51.5756},{id:'M94',n:'Croc Eye Galaxy',ra:12.8481,dec:41.1203},{id:'M110',n:'Andromeda Companion',ra:0.6728,dec:41.6853},{id:'NGC2237',n:'Rosette Nebula',ra:6.5333,dec:5.0500},{id:'NGC2264',n:'Christmas Tree Cluster/Cone Nebula',ra:6.6833,dec:9.8833},{id:'NGC2392',n:'Eskimo Nebula',ra:7.4852,dec:20.9118},{id:'NGC3242',n:'Ghost of Jupiter',ra:10.4127,dec:-18.6411},{id:'NGC4565',n:'Needle Galaxy',ra:12.6060,dec:25.9877},{id:'NGC4631',n:'Whale Galaxy',ra:12.7042,dec:32.5415},{id:'NGC5907',n:'Splinter Galaxy',ra:15.2745,dec:56.3289},{id:'NGC6826',n:'Blinking Planetary',ra:19.7485,dec:50.5259},{id:'NGC6888',n:'Crescent Nebula',ra:20.2010,dec:38.3550},{id:'IC434',n:'Horsehead Nebula',ra:5.6833,dec:-2.4667},{id:'IC1805',n:'Heart Nebula',ra:2.5500,dec:61.4500},{id:'IC1848',n:'Soul Nebula',ra:2.8500,dec:60.4333}];const catStars=[{id:'Polaris',n:'Polaris',ra:2.5303,dec:89.2641},{id:'Sirius',n:'Sirius',ra:6.7525,dec:-16.7161},{id:'Canopus',n:'Canopus',ra:6.3992,dec:-52.6957},{id:'Arcturus',n:'Arcturus',ra:14.2610,dec:19.1825},{id:'Vega',n:'Vega',ra:18.6156,dec:38.7837},{id:'Capella',n:'Capella',ra:5.2782,dec:45.9980},{id:'Rigel',n:'Rigel',ra:5.2423,dec:-8.2016},{id:'Procyon',n:'Procyon',ra:7.6550,dec:5.2250},{id:'Betelgeuse',n:'Betelgeuse',ra:5.9195,dec:7.4071},{id:'Altair',n:'Altair',ra:19.8464,dec:8.8683},{id:'Aldebaran',n:'Aldebaran',ra:4.5987,dec:16.5093},{id:'Spica',n:'Spica',ra:13.4199,dec:-11.1614},{id:'Antares',n:'Antares',ra:16.4901,dec:-26.4320},{id:'Pollux',n:'Pollux',ra:7.7553,dec:28.0262},{id:'Fomalhaut',n:'Fomalhaut',ra:22.9608,dec:-29.6222},{id:'Deneb',n:'Deneb',ra:20.6905,dec:45.2803},{id:'Regulus',n:'Regulus',ra:10.1395,dec:11.9672},{id:'Castor',n:'Castor',ra:7.5767,dec:31.8883},{id:'Bellatrix',n:'Bellatrix',ra:5.4189,dec:6.3497},{id:'Elnath',n:'Elnath',ra:5.4382,dec:28.6075},{id:'Alnitak',n:'Alnitak',ra:5.6793,dec:-1.9426},{id:'Alnilam',n:'Alnilam',ra:5.6036,dec:-1.2019},{id:'Mintaka',n:'Mintaka',ra:5.5334,dec:-0.2991},{id:'Dubhe',n:'Dubhe',ra:11.0621,dec:61.7510},{id:'Mizar',n:'Mizar',ra:13.3988,dec:54.9254},{id:'Achernar',n:'Achernar',ra:1.6286,dec:-57.2368},{id:'Hadar',n:'Beta Centauri',ra:14.0637,dec:-60.3730},{id:'Acrux',n:'Alpha Crucis',ra:12.4433,dec:-63.0991},{id:'Gacrux',n:'Gamma Crucis',ra:12.5194,dec:-57.1132},{id:'Menkent',n:'Theta Centauri',ra:14.1114,dec:-36.3700},{id:'Rasalhague',n:'Alpha Ophiuchi',ra:17.5822,dec:12.5600},{id:'Kochab',n:'Beta Ursae Minoris',ra:14.8451,dec:74.1555},{id:'Alkaid',n:'Eta Ursae Majoris',ra:13.7923,dec:49.3133},{id:'Alioth',n:'Epsilon Ursae Majoris',ra:12.9005,dec:55.9598},{id:'Alcor',n:'Alcor',ra:13.4204,dec:54.9879},{id:'Alphecca',n:'Alpha Coronae Borealis',ra:15.5781,dec:26.7147},{id:'Rasalgethi',n:'Alpha Herculis',ra:17.2441,dec:14.3903},{id:'Enif',n:'Epsilon Pegasi',ra:21.7364,dec:9.8750},{id:'Scheat',n:'Beta Pegasi',ra:23.0629,dec:28.0828},{id:'Markab',n:'Alpha Pegasi',ra:23.0793,dec:15.2053},{id:'Mirach',n:'Beta Andromedae',ra:1.1622,dec:35.6206},{id:'Almach',n:'Gamma Andromedae',ra:2.0649,dec:42.3297},{id:'Hamal',n:'Alpha Arietis',ra:2.1195,dec:23.4624},{id:'Mirfak',n:'Alpha Persei',ra:3.4054,dec:49.8612},{id:'Algol',n:'Beta Persei',ra:3.1361,dec:40.9556}];const catSolar=['Sun','Moon','Mercury','Venus','Mars','Jupiter','Saturn','Uranus','Neptune'];const catExtraCompact=`NGC869|Double Cluster h Persei|23300|571330|open^NGC884|Double Cluster chi Persei|23667|571500|open^NGC457|Owl Cluster|13167|582830|open^NGC663|Cassiopeia Open Cluster|17667|612170|open^NGC752|Andromeda Open Cluster|19583|377830|open^NGC7789|Caroline Rose Cluster|239583|567170|open^NGC7000|North America Nebula|209667|443330|nebula^IC5070|Pelican Nebula|208333|443670|nebula^NGC6960|Western Veil Nebula|207667|307000|nebula^NGC6992|Eastern Veil Nebula|209333|317170|nebula^NGC7635|Bubble Nebula|233333|612000|nebula^NGC281|Pacman Nebula|8833|566330|nebula^NGC1499|California Nebula|40000|366330|nebula^NGC2024|Flame Nebula|57000|-18500|nebula^NGC1977|Running Man Nebula|55917|-48500|nebula^NGC2174|Monkey Head Nebula|61500|206500|nebula^NGC2359|Thor's Helmet|73167|-132170|nebula^NGC3372|Carina Nebula|107500|-598670|nebula^NGC3603|Southern Nebula Cluster|112500|-612670|nebula^NGC6188|Fighting Dragons Nebula|166667|-487670|nebula^NGC6334|Cat's Paw Nebula|173333|-361170|nebula^NGC6357|Lobster Nebula|174000|-342000|nebula^M6|Butterfly Cluster|176683|-322170|open^M7|Ptolemy Cluster|178975|-348170|open^M10|Globular Cluster Ophiuchus|169517|-41000|globular^M12|Globular Cluster Ophiuchus|167875|-19500|globular^M14|Globular Cluster Ophiuchus|176267|-32450|globular^M19|Globular Cluster Ophiuchus|170438|-262670|globular^M21|Sagittarius Open Cluster|180700|-225000|open^M23|Sagittarius Open Cluster|179500|-190170|open^M24|Sagittarius Star Cloud|182667|-184830|open^M25|Sagittarius Open Cluster|185300|-191170|open^M26|Scutum Open Cluster|187517|-93830|open^M28|Globular Cluster Sagittarius|184100|-248670|globular^M29|Cygnus Open Cluster|203983|385330|open^M30|Globular Cluster Capricornus|216728|-231800|globular^M34|Perseus Open Cluster|27000|427830|open^M39|Cygnus Open Cluster|215333|484330|open^M40|Winnecke 4 Double Star|123700|580830|star^M48|Hydra Open Cluster|82283|-57500|open^M50|Monoceros Open Cluster|70500|-83330|open^M52|Cassiopeia Open Cluster|234000|616000|open^M54|Globular Cluster Sagittarius|189175|-304830|globular^M55|Globular Cluster Sagittarius|196667|-309670|globular^M56|Globular Cluster Lyra|192767|301830|globular^M69|Globular Cluster Sagittarius|185231|-323480|globular^M70|Globular Cluster Sagittarius|187202|-322930|globular^M71|Sagitta Globular Cluster|198960|187790|globular^M72|Globular Cluster Aquarius|208910|-125370|globular^M73|Aquarius Asterism|209833|-126330|open^M75|Globular Cluster Sagittarius|201013|-219220|globular^M79|Globular Cluster Lepus|54029|-245240|globular^M80|Globular Cluster Scorpius|162830|-229760|globular^M107|Globular Cluster Ophiuchus|165422|-130540|globular^M108|Surfboard Galaxy|111919|556740|galaxy^M109|Barred Spiral Galaxy|119599|533750|galaxy^NGC253|Sculptor Galaxy|7925|-252880|galaxy^NGC288|Sculptor Globular Cluster|8783|-265830|globular^NGC891|Edge-on Galaxy Andromeda|23758|423500|galaxy^NGC1023|Perseus Lenticular Galaxy|26767|390630|galaxy^NGC1232|Eridanus Spiral Galaxy|31620|-205790|galaxy^NGC1300|Barred Spiral Galaxy|33319|-194110|galaxy^NGC1316|Fornax A Galaxy|33783|-372080|galaxy^NGC1365|Great Barred Spiral Galaxy|35600|-361400|galaxy^NGC2403|Camelopardalis Galaxy|76150|656020|galaxy^NGC2683|UFO Galaxy|88775|334210|galaxy^NGC2903|Leo Galaxy|95333|215000|galaxy^NGC3115|Spindle Galaxy|100872|-77180|galaxy^NGC3521|Bubble Galaxy|110950|-350|galaxy^NGC3628|Hamburger Galaxy|113380|135890|galaxy^NGC4038|Antennae Galaxies|120314|-188670|galaxy^NGC4244|Silver Needle Galaxy|122939|378070|galaxy^NGC4449|Canes Venatici Galaxy|124698|440940|galaxy^NGC4725|One-armed Spiral Galaxy|128400|255010|galaxy^NGC5128|Centaurus A|134240|-430190|galaxy^NGC5139|Omega Centauri|134467|-474790|globular^NGC5195|M51 Companion|134990|472660|galaxy^NGC5236|Southern Pinwheel M83|136167|-298660|galaxy^NGC5986|Lupus Globular Cluster|157700|-377860|globular^NGC6144|Scorpius Globular Cluster|164500|-260230|globular^NGC6231|Northern Jewel Box|169000|-418000|open^NGC6543|Cat's Eye Nebula|179710|666330|planetary_nebula^NGC6572|Blue Racquetball Nebula|182010|68530|planetary_nebula^NGC6720|Ring Nebula M57|188931|330290|planetary_nebula^NGC6752|Pavo Globular Cluster|191767|-599840|globular^NGC7662|Blue Snowball Nebula|234310|425350|planetary_nebula^IC342|Hidden Galaxy|37800|680960|galaxy^IC1396|Elephant Trunk Nebula|216500|575000|nebula^IC5146|Cocoon Nebula|218917|472670|nebula^B33|Horsehead Dark Nebula|56833|-24670|nebula^Barnard33|Horsehead Nebula|56833|-24670|nebula^Caldwell14|Double Cluster|23500|571330|open^Caldwell20|North America Nebula|209667|443330|nebula^Caldwell33|Eastern Veil Nebula|209333|317170|nebula^Caldwell34|Western Veil Nebula|207667|307000|nebula^Caldwell49|Rosette Nebula|65333|50500|nebula^Caldwell63|Helix Nebula|224939|-208370|planetary_nebula^Caldwell76|Centaurus A|134240|-430190|galaxy^Caldwell80|Omega Centauri|134467|-474790|globular^Caldwell92|Carina Nebula|107500|-598670|nebula^Caldwell93|Jewel Box Cluster|128833|-603670|open`;function catDecodeExtra(s){return s.split('^').filter(Boolean).map(r=>{let p=r.split('|');return{id:p[0],n:p[1],ra:Number(p[2])/10000,dec:Number(p[3])/10000,k:p[4]||'other'}})}const catExtra=catDecodeExtra(catExtraCompact);/* BSC5_GENERATED_BEGIN */const catBSC=[];let catBSCLoaded=false,catBSCLoading=false;function catBscCount(){return catBSC.length}function catDecodeBscText(s){return s.split('^').filter(Boolean).map(r=>{let p=r.split('|');let hr=p[0],m=Number(p[4])/100;return{id:'HR'+hr,n:(p[1]||('HR'+hr))+' mag '+m.toFixed(2),ra:Number(p[2])/10000,dec:Number(p[3])/10000,mag:m,k:'star'}})}async function loadBSC5(){if(catBSCLoaded)return true;if(catBSCLoading)return false;catBSCLoading=true;setText('bscCount','loading...');try{let t=await getText('/bsc5_data');let a=catDecodeBscText(t);catBSC.splice(0,catBSC.length,...a);catBSCLoaded=true;setText('bscCount',String(catBSC.length));return true}catch(e){setText('bscCount','load failed');return false}finally{catBSCLoading=false}}/* BSC5_GENERATED_END */function catBscCount(){return typeof catBSC!=='undefined'?catBSC.length:0}function degNorm(x){x=x%360;if(x<0)x+=360;return x}function rad(d){return d*Math.PI/180}function deg(r){return r*180/Math.PI}function jdNow(){let d=new Date();return d.getTime()/86400000+2440587.5}function sunRaDec(){let jd=jdNow(),n=jd-2451545.0,L=degNorm(280.460+0.9856474*n),g=degNorm(357.528+0.9856003*n),lam=degNorm(L+1.915*Math.sin(rad(g))+0.020*Math.sin(rad(2*g))),eps=23.439-0.0000004*n;let ra=deg(Math.atan2(Math.cos(rad(eps))*Math.sin(rad(lam)),Math.cos(rad(lam))))/15;if(ra<0)ra+=24;let dec=deg(Math.asin(Math.sin(rad(eps))*Math.sin(rad(lam))));return{ra:ra,dec:dec,n:'Sun',id:'Sun',approx:true}}function moonRaDec(){let jd=jdNow(),d=jd-2451543.5,N=degNorm(125.1228-0.0529538083*d),i=5.1454,w=degNorm(318.0634+0.1643573223*d),a=60.2666,e=0.054900,M=degNorm(115.3654+13.0649929509*d);let E=rad(M)+e*Math.sin(rad(M))*(1+e*Math.cos(rad(M)));let xv=a*(Math.cos(E)-e),yv=a*(Math.sqrt(1-e*e)*Math.sin(E));let v=deg(Math.atan2(yv,xv)),r=Math.sqrt(xv*xv+yv*yv);let xh=r*(Math.cos(rad(N))*Math.cos(rad(v+w))-Math.sin(rad(N))*Math.sin(rad(v+w))*Math.cos(rad(i)));let yh=r*(Math.sin(rad(N))*Math.cos(rad(v+w))+Math.cos(rad(N))*Math.sin(rad(v+w))*Math.cos(rad(i)));let zh=r*(Math.sin(rad(v+w))*Math.sin(rad(i)));let lon=degNorm(deg(Math.atan2(yh,xh))),lat=deg(Math.atan2(zh,Math.sqrt(xh*xh+yh*yh)));let n=jd-2451545.0,eps=23.439-0.0000004*n;let xe=Math.cos(rad(lon))*Math.cos(rad(lat));let ye=Math.sin(rad(lon))*Math.cos(rad(lat))*Math.cos(rad(eps))-Math.sin(rad(lat))*Math.sin(rad(eps));let ze=Math.sin(rad(lon))*Math.cos(rad(lat))*Math.sin(rad(eps))+Math.sin(rad(lat))*Math.cos(rad(eps));let ra=deg(Math.atan2(ye,xe))/15;if(ra<0)ra+=24;let dec=deg(Math.atan2(ze,Math.sqrt(xe*xe+ye*ye)));return{ra:ra,dec:dec,n:'Moon',id:'Moon',approx:true}}function simpleSolar(name){if(name==='Sun')return sunRaDec();if(name==='Moon')return moonRaDec();let base={Mercury:[4.092,252.3,7],Venus:[1.602,181.9,3.4],Mars:[0.524,355.4,1.85],Jupiter:[0.0831,34.4,1.3],Saturn:[0.0335,50.1,2.5],Uranus:[0.0117,314.0,0.8],Neptune:[0.006,304.0,1.8]};let b=base[name];if(!b)return null;let jd=jdNow(),n=jd-2451545.0,lon=degNorm(b[1]+b[0]*n),eps=23.439-0.0000004*n;let ra=deg(Math.atan2(Math.cos(rad(eps))*Math.sin(rad(lon)),Math.cos(rad(lon))))/15;if(ra<0)ra+=24;let dec=deg(Math.asin(Math.sin(rad(eps))*Math.sin(rad(lon))));return{ra:ra,dec:dec,n:name,id:name,approx:true}}function catKind(o){if(o&&o.k)return o.k;let n=((o.n||'')+' '+(o.id||'')).toLowerCase();if(n.includes('globular'))return'globular';if(n.includes('open cluster')||n.includes('cluster'))return'open';if(n.includes('planetary')||n.includes('dumbbell')||n.includes('ring nebula')||n.includes('eskimo')||n.includes('ghost of jupiter')||n.includes('blinking'))return'planetary_nebula';if(n.includes('galaxy')||n.includes('andromeda')||n.includes('whirlpool')||n.includes('sombrero')||n.includes('pinwheel')||n.includes('needle')||n.includes('whale'))return'galaxy';if(n.includes('nebula')||n.includes('horsehead')||n.includes('rosette')||n.includes('heart')||n.includes('soul')||n.includes('veil'))return'nebula';return'other'}function catAllRows(){let a=[];catSolar.forEach(x=>a.push({id:x,n:x,src:'solar'}));catDSO.forEach(x=>a.push(Object.assign({src:'dso'},x)));catExtra.forEach(x=>a.push(Object.assign({src:'extra'},x)));catStars.forEach(x=>a.push(Object.assign({src:'star'},x)));catBSC.forEach(x=>a.push(Object.assign({src:'bsc'},x)));return a}function mountRaDecNow(){if(!lastStatus||!lastStatus.cacheValid)return null;let raH=Number(lastStatus.raHours),dec=Number(lastStatus.decDeg);if(!isFinite(raH)||!isFinite(dec))return null;return{raH:((raH%24)+24)%24,dec:dec}}function catAngularDistanceDeg(x){let m=mountRaDecNow();if(!m||!x||!isFinite(x.ra)||!isFinite(x.dec))return 9999;let ra1=m.raH*Math.PI/12,ra2=Number(x.ra)*Math.PI/12,d1=m.dec*Math.PI/180,d2=Number(x.dec)*Math.PI/180;let c=Math.sin(d1)*Math.sin(d2)+Math.cos(d1)*Math.cos(d2)*Math.cos(ra1-ra2);return Math.acos(Math.max(-1,Math.min(1,c)))*180/Math.PI}function catIdentifyPool(){let a=catSolar.map(x=>simpleSolar(x)).filter(x=>x&&isFinite(x.ra)&&isFinite(x.dec)).map(x=>Object.assign({src:'solar'},x)).concat(catDSO.map(x=>Object.assign({src:'dso'},x))).concat(catExtra.map(x=>Object.assign({src:'extra'},x))).concat(catStars.map(x=>Object.assign({src:'star'},x)));if(catBSCLoaded)a=a.concat(catBSC.map(x=>Object.assign({src:'bsc'},x)));return a}let lastPointingIdKey='';function autoUpdatePointingId(){if(!lastStatus||!lastStatus.cacheValid)return;let k=Number(lastStatus.raHours).toFixed(4)+','+Number(lastStatus.decDeg).toFixed(3);if(k===lastPointingIdKey)return;lastPointingIdKey=k;if(typeof identifyPointingNow==='function')identifyPointingNow()}function sameCatalogObject(a,b){if(!a||!b)return false;return (a.src||'dso')===(b.src||'dso')&&a.id===b.id}function catalogShortLabel(x){return x?x.id+(x.n&&x.n!==x.id?' - '+x.n:''):'?'}function identifyPointingNow(){let m=mountRaDecNow(),e=id('nearestInfo'),box=id('pointingIdBox'),s=id('nearestSelect');if(s)s.innerHTML='';let nc=id('nearCount');if(nc)nc.textContent='0';if(!m){if(box)box.value='waiting for valid mount RA/Dec cache';if(e)e.innerHTML='Pointing ID: waiting for valid mount RA/Dec cache';return}if(!catBSCLoaded&&!catBSCLoading){loadBSC5().then(()=>{lastPointingIdKey='';identifyPointingNow();catPopulate()})}let a=catIdentifyPool().map(x=>Object.assign({},x,{dist:catAngularDistanceDeg(x)})).filter(x=>isFinite(x.dist)&&x.dist<9999).sort((x,y)=>x.dist-y.dist);let best=a[0];if(!best){if(box)box.value='no catalog match yet';if(e)e.innerHTML='Pointing ID: no catalog match yet';return}if(box)box.value=catOptionText(best);let nr=id('nearRadius'),rad=nr?Number(nr.value):10;if(!isFinite(rad)||rad<=0)rad=10;let near=a.filter(x=>!sameCatalogObject(x,best)&&isFinite(x.dist)&&x.dist<=rad);if(s){let nc=id('nearCount');if(nc)nc.textContent=String(near.length);let ph=document.createElement('option');ph.value='';ph.textContent=near.length?'Select a nearby object':'No nearby objects inside radius';ph.selected=true;s.appendChild(ph);near.forEach((x,i)=>{let op=document.createElement('option');op.value=(x.src||'dso')+':'+x.id;op.textContent=(i===0?'BEST: ':'')+catNearestOptionText(x);s.appendChild(op)})}if(e)e.innerHTML='<b>Pointing ID:</b> '+catalogShortLabel(best)+'<br><b>Mount RA/Dec used:</b> '+m.raH.toFixed(6)+' h / '+m.dec.toFixed(6)+' deg<br><b>Distance:</b> '+best.dist.toFixed(2)+' deg'}function catSortAndLimit(a){let sm=id('cat_sort'),sort=sm?sm.value:'brightness';if(sort==='name')a.sort((x,y)=>(x.n||x.id||'').localeCompare(y.n||y.id||''));else if(sort==='visibility')a.sort((x,y)=>{let ax=catAltAzFromRaDec(x.ra,x.dec),ay=catAltAzFromRaDec(y.ra,y.dec);let va=((ax&&isFinite(ax.alt))?ax.alt:-999),vb=((ay&&isFinite(ay.alt))?ay.alt:-999);return vb-va});else a.sort((x,y)=>(isFinite(x.mag)?x.mag:99)-(isFinite(y.mag)?y.mag:99));window.catTotalBeforeLimit=a.length;return a}function catBaseArrayForGroup(v){let a=[];if(v==='solar')a=catSolar.map(x=>({id:x,n:x,src:'solar'}));else if(v==='stars')a=catStars.map(x=>Object.assign({src:'star'},x));else if(v==='bsc'){if(!catBSCLoaded&&!catBSCLoading)loadBSC5().then(()=>{identifyPointingNow();catPopulate()});a=catBSC.map(x=>Object.assign({src:'bsc'},x));}else{a=catDSO.map(x=>Object.assign({src:'dso'},x)).concat(catExtra.map(x=>Object.assign({src:'extra'},x)));if(v==='galaxy'||v==='nebula'||v==='planetary_nebula'||v==='globular'||v==='open')a=a.filter(x=>catKind(x)===v);}return a}function catArray(){let g=id('cat_group'),v=g?g.value:'messier',q=(id('cat_search')?id('cat_search').value:'').toLowerCase();let a=[];if(q){a=catAllRows().filter(x=>(x.id+' '+(x.n||'')).toLowerCase().includes(q));}else a=catBaseArrayForGroup(v);return catSortAndLimit(a)}window.catVisibleOnly=false;function catVisibleNow(c){let aa=catAltAzFromRaDec(c.ra,c.dec);if(!aa||aa.alt<0)return false;if(!lastStatus||!lastStatus.siteValid||!lastStatus.timeValid)return false;let lat=Number(lastStatus.latitude)*Math.PI/180,dec=Number(c.dec)*Math.PI/180,cLat=Math.cos(lat),cDec=Math.cos(dec);if(!isFinite(lat)||!isFinite(dec)||Math.abs(cLat)<1e-6||Math.abs(cDec)<1e-6)return false;let cosH=(0-Math.sin(lat)*Math.sin(dec))/(cLat*cDec);if(cosH<-1)return true;if(cosH>1)return false;let H=Math.acos(Math.max(-1,Math.min(1,cosH)))*12/Math.PI,lst=lstHours();if(!isFinite(lst))return false;let hoursUntilSet=(((Number(c.ra)+H-lst)%24)+24)%24/1.00273790935;return hoursUntilSet>0.02}function catToggleVisible(){}function localTzAbbr(){if(!lastStatus)return'';let off=Number(lastStatus.utcOffsetMinutes);if(!isFinite(off))return'';if(off===-420)return'MST';if(off===-360)return'MDT';let sg=off>=0?'+':'-',a=Math.abs(off),h=Math.floor(a/60),m=a%60;return'UTC'+sg+String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')}function eventBaseMs(dayOff){if(!lastStatus)return NaN;let off=Number(lastStatus.utcOffsetMinutes)||0;return Date.UTC(Number(lastStatus.localYear),Number(lastStatus.localMonth)-1,Number(lastStatus.localDay)+dayOff)-off*60000}function eventFmt(ms,base){let off=Number(lastStatus.utcOffsetMinutes)||0,d=new Date(ms+off*60000),b=new Date(base+off*60000),h=d.getUTCHours(),m=d.getUTCMinutes(),ap=h>=12?'PM':'AM',hh=h%12;if(!hh)hh=12;let suf=d.getUTCDate()!==b.getUTCDate()?' +1':'';return hh+':'+String(m).padStart(2,'0')+' '+ap+suf}function sunMoonEvents(kind){if(!lastStatus||!lastStatus.siteValid||!lastStatus.timeValid)return null;let lat=Number(lastStatus.latitude),lon=Number(lastStatus.longitude);if(!isFinite(lat)||!isFinite(lon))return null;let r=Math.PI/180,dayMs=864e5,J1970=2440588,J2000=2451545,toJ=t=>t/dayMs-0.5+J1970,fromJ=j=>(j+0.5-J1970)*dayMs,toD=t=>toJ(t)-J2000,lw=-lon*r,phi=lat*r,ob=23.4397*r;function ra(l,b){return Math.atan2(Math.sin(l)*Math.cos(ob)-Math.tan(b)*Math.sin(ob),Math.cos(l))}function dec(l,b){return Math.asin(Math.sin(b)*Math.cos(ob)+Math.cos(b)*Math.sin(ob)*Math.sin(l))}function sid(d){return r*(280.16+360.9856235*d)-lw}function alt(H,d){return Math.asin(Math.sin(phi)*Math.sin(d)+Math.cos(phi)*Math.cos(d)*Math.cos(H))}function refr(h){if(h<0)h=0;return 0.0002967/Math.tan(h+0.00312536/(h+0.08901179))}function sunC(d){let M=r*(357.5291+0.98560028*d),C=r*(1.9148*Math.sin(M)+0.02*Math.sin(2*M)+0.0003*Math.sin(3*M)),P=r*102.9372,L=M+C+P+Math.PI;return{M:M,L:L,dec:dec(L,0),ra:ra(L,0)}}function moonC(d){let L=r*(218.316+13.176396*d),M=r*(134.963+13.064993*d),F=r*(93.272+13.22935*d),l=L+r*6.289*Math.sin(M),b=r*5.128*Math.sin(F);return{ra:ra(l,b),dec:dec(l,b)}}function moonAlt(t){let d=toD(t),c=moonC(d),h=alt(sid(d)-c.ra,c.dec);return h+refr(h)}function solar(base){let d=toD(base),n=Math.round(d-0.0009-lw/(2*Math.PI)),ds=0.0009+lw/(2*Math.PI)+n,c=sunC(ds),Jnoon=J2000+ds+0.0053*Math.sin(c.M)-0.0069*Math.sin(2*c.L),w=Math.acos((Math.sin(-0.833*r)-Math.sin(phi)*Math.sin(c.dec))/(Math.cos(phi)*Math.cos(c.dec))),a=w/(2*Math.PI),Jset=J2000+ds+a+0.0053*Math.sin(c.M)-0.0069*Math.sin(2*c.L),Jrise=Jnoon-(Jset-Jnoon);return{rise:fromJ(Jrise),set:fromJ(Jset)}}function moonDay(base){let hc=0.133*r,h0=moonAlt(base)-hc,rise=null,set=null;for(let i=1;i<=24;i+=2){let h1=moonAlt(base+i*3600e3)-hc,h2=moonAlt(base+(i+1)*3600e3)-hc,a=(h0+h2)/2-h1,b=(h2-h0)/2,xe=-b/(2*a),ye=(a*xe+b)*xe+h1,D=b*b-4*a*h1,n=0,x1=0,x2=0;if(D>=0){let dx=Math.sqrt(D)/(Math.abs(a)*2);x1=xe-dx;x2=xe+dx;if(Math.abs(x1)<=1)n++;if(Math.abs(x2)<=1)n++;if(x1<-1)x1=x2}if(n===1){if(h0<0)rise=base+(i+x1)*3600e3;else set=base+(i+x1)*3600e3}else if(n===2){rise=base+(i+(ye<0?x2:x1))*3600e3;set=base+(i+(ye<0?x1:x2))*3600e3}if(rise&&set)break;h0=h2}return{rise:rise,set:set}}let base=eventBaseMs(0);if(kind==='Sun'){let e=solar(base);return{short:'R '+eventFmt(e.rise,base)+' S '+eventFmt(e.set,base),detail:'Rise/Set: sunrise '+eventFmt(e.rise,base)+' / sunset '+eventFmt(e.set,base)}}if(kind==='Moon'){let e=moonDay(base);if(!e.rise)e.rise=moonDay(eventBaseMs(1)).rise;if(!e.set)e.set=moonDay(eventBaseMs(1)).set;return{short:'R '+(e.rise?eventFmt(e.rise,base):'none')+' S '+(e.set?eventFmt(e.set,base):'none'),detail:'Rise/Set: moonrise '+(e.rise?eventFmt(e.rise,base):'none')+' / moonset '+(e.set?eventFmt(e.set,base):'none')}}return null}function catRiseSet(c,decArg){if(!lastStatus||!lastStatus.siteValid||!lastStatus.timeValid)return null;if(c&&typeof c==='object'&&(c.id==='Sun'||c.id==='Moon'))return sunMoonEvents(c.id);let raHours=typeof c==='object'?c.ra:c,decDeg=typeof c==='object'?c.dec:decArg;let tz=localTzAbbr(),z=tz?' '+tz:'',lat=Number(lastStatus.latitude)*Math.PI/180,dec=Number(decDeg)*Math.PI/180,cLat=Math.cos(lat),cDec=Math.cos(dec);if(!isFinite(lat)||!isFinite(dec)||Math.abs(cLat)<1e-6||Math.abs(cDec)<1e-6)return null;let cosH=(0-Math.sin(lat)*Math.sin(dec))/(cLat*cDec);if(cosH>1)return{short:'never rises',detail:'Rise/Set: never rises at current site'};if(cosH<-1)return{short:'circumpolar',detail:'Rise/Set: circumpolar at current site'};let H=Math.acos(Math.max(-1,Math.min(1,cosH)))*12/Math.PI,lst=lstHours();if(!isFinite(lst))return null;function p(n){return String(n).padStart(2,'0')}function at(targetLst){let dh=(((targetLst-lst)%24)+24)%24/1.00273790935,now=Number(lastStatus.localHour)*3600+Number(lastStatus.localMinute)*60+Number(lastStatus.localSecond),sec=Math.round((now+dh*3600)%86400);if(sec<0)sec+=86400;return p(Math.floor(sec/3600))+':'+p(Math.floor((sec%3600)/60))}let rr=at(Number(raHours)-H),ss=at(Number(raHours)+H);return{short:'R '+rr+z+' S '+ss+z,detail:'Rise/Set: next rise '+rr+z+' / next set '+ss+z}}function catAltAzShort(c){let aa=c?catAltAzFromRaDec(c.ra,c.dec):null;if(aa&&isFinite(aa.alt)&&isFinite(aa.az))return'Alt '+Number(aa.alt).toFixed(1)+' Az '+Number(aa.az).toFixed(1);return'Alt ? Az ?'}function catOptionText(x){let c=x.src==='solar'?simpleSolar(x.id):x;let t=x.id+(x.n&&x.n!==x.id?' - '+x.n:'');if(c)t+=' | '+catAltAzShort(c);let rs=c?catRiseSet(c):null;if(rs)t+=' | '+rs.short;return t}function catNearestOptionText(x){let t=catOptionText(x);if(isFinite(x.dist)&&x.dist<9999)t+=' | '+x.dist.toFixed(2)+' deg away';return t}function catRefreshLabels(){let o=id('cat_obj');if(!o)return;let arr=catArray(),m={};arr.forEach(x=>{m[(x.src||'dso')+':'+x.id]=catOptionText(x)});for(let i=0;i<o.options.length;i++){let v=o.options[i].value;if(m[v])o.options[i].textContent=m[v]}}function catPopulate(){setText('bscCount',String(catBscCount()));let o=id('cat_obj');if(!o)return;let arr=catArray();let old=o.value;o.innerHTML='';arr.forEach(x=>{let op=document.createElement('option');let c=x.src==='solar'?simpleSolar(x.id):x,aa=c?catAltAzFromRaDec(c.ra,c.dec):null;op.value=(x.src||'dso')+':'+x.id;op.textContent=catOptionText(x);if(aa&&isFinite(aa.alt)&&aa.alt<0){op.style.color='#777';op.style.backgroundColor='#222'}o.appendChild(op)});setText('catShown',String(arr.length));setText('catTotal',String(window.catTotalBeforeLimit||arr.length));if(old){for(let i=0;i<o.options.length;i++){if(o.options[i].value===old){o.selectedIndex=i;break}}}if(o.selectedIndex<0&&o.options.length>0)o.selectedIndex=0;catUpdate()}function catSelected(){let o=id('cat_obj');if(!o||!o.value)return null;let p=o.value.split(':'),src=p[0],v=p.slice(1).join(':');if(src==='solar')return simpleSolar(v);if(src==='star')return catStars.find(x=>x.id===v);if(src==='bsc')return catBSC.find(x=>x.id===v);if(src==='extra')return catExtra.find(x=>x.id===v);return catDSO.find(x=>x.id===v)}function catSetInfo(s){let e=document.getElementById('cat_info');if(!e)return;e.innerHTML=s}function hms(ra){ra=((Number(ra)%24)+24)%24;let h=Math.floor(ra),m=Math.floor((ra-h)*60),s=(((ra-h)*60-m)*60);return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+s.toFixed(1).padStart(4,'0')}function dms(dec){let d0=Number(dec),sg=d0<0?'-':'+';d0=Math.abs(d0);let d=Math.floor(d0),m=Math.floor((d0-d)*60),s=(((d0-d)*60-m)*60);return sg+String(d).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+s.toFixed(0).padStart(2,'0')}function catAltAzFromRaDec(raHours,decDeg){if(!lastStatus)return null;let lat=Number(lastStatus.latitude),lon=Number(lastStatus.longitude),yr=Number(lastStatus.localYear),mo=Number(lastStatus.localMonth),dy=Number(lastStatus.localDay),hr=Number(lastStatus.localHour),mi=Number(lastStatus.localMinute),se=Number(lastStatus.localSecond);if(!isFinite(lat)||!isFinite(lon)||!isFinite(yr)||!isFinite(mo)||!isFinite(dy)||!isFinite(hr)||!isFinite(mi)||!isFinite(se))return null;function d2r(d){return d*Math.PI/180}function r2d(r){return r*180/Math.PI}let off=Number(lastStatus.utcOffsetMinutes||0),utcMs=Date.UTC(yr,mo-1,dy,hr,mi,se)-off*60000,jd=utcMs/86400000+2440587.5,T=(jd-2451545.0)/36525.0,gmst=280.46061837+360.98564736629*(jd-2451545.0)+0.000387933*T*T-(T*T*T)/38710000.0;gmst=((gmst%360)+360)%360;let lst=((gmst+lon)%360+360)%360,raDeg=((Number(raHours)*15)%360+360)%360,ha=((lst-raDeg)%360+360)%360;if(ha>180)ha-=360;let haR=d2r(ha),decR=d2r(Number(decDeg)),latR=d2r(lat),sinAlt=Math.sin(decR)*Math.sin(latR)+Math.cos(decR)*Math.cos(latR)*Math.cos(haR);sinAlt=Math.max(-1,Math.min(1,sinAlt));let alt=r2d(Math.asin(sinAlt)),cosAz=(Math.sin(decR)-Math.sin(d2r(alt))*Math.sin(latR))/(Math.cos(d2r(alt))*Math.cos(latR));cosAz=Math.max(-1,Math.min(1,cosAz));let az=r2d(Math.acos(cosAz));if(Math.sin(haR)>0)az=360-az;az=((az%360)+360)%360;return{alt:alt,az:az}}function catUpdate(){let c=catSelected();if(!c){catSetInfo('RA ? / Dec ?<br>Sky Alt ? / Az ?<br>Mount Alt ? / Az ?');return}let aa=catAltAzFromRaDec(c.ra,c.dec);let coord='RA '+hms(c.ra)+' h / Dec '+dms(c.dec)+' deg<br>Sky Alt '+(aa?Number(aa.alt).toFixed(2):'?')+' deg / Az '+(aa?Number(aa.az).toFixed(2):'?')+' deg';coord+='<br>Mount Alt '+(lastStatus&&lastStatus.altAzCacheValid?Number(lastStatus.altDeg).toFixed(2):'?')+' deg / Az '+(lastStatus&&lastStatus.altAzCacheValid?Number(lastStatus.azDeg).toFixed(2):'?')+' deg';if(c.approx)coord+=' APPROX ephemeris';catSetInfo(coord)}function groupForCatalogItem(c){let src=c?(c.src||'dso'):'dso';if(src==='bsc')return'bsc';if(src==='star')return'stars';if(src==='solar')return'solar';let k=catKind(c);if(k==='galaxy'||k==='nebula'||k==='planetary_nebula'||k==='globular'||k==='open')return k;return'messier'}function forceObjectPulldownTo(c){if(!c)return false;let o=id('cat_obj');if(!o)return false;let val=(c.src||'dso')+':'+c.id;for(let i=0;i<o.options.length;i++){if(o.options[i].value===val){o.selectedIndex=i;catUpdate();return true}}return false}function selectNearestCandidate(){let s=id('nearestSelect');if(!s||!s.value)return;let p=s.value.split(':'),src=p[0],objId=p.slice(1).join(':'),a=catIdentifyPool();let c=a.find(x=>(x.src||'dso')===src&&x.id===objId);if(!c)return;let g=id('cat_group');if(g){let gv=groupForCatalogItem(c);if(g.value!==gv)g.value=gv}let search=id('cat_search');if(search)search.value='';catPopulate();if(!forceObjectPulldownTo(c)){let search2=id('cat_search');if(search2)search2.value=c.id;catPopulate();forceObjectPulldownTo(c)}}function setRaDecRaw(ra,dec){let r=document.getElementById('ra_hours'),d=document.getElementById('dec_deg');gotoRaDecDirty=false;if(r){r.dataset.dirty='0';r.value=Number(ra).toFixed(6);r.dispatchEvent(new Event('input',{bubbles:true}))}if(d){d.dataset.dirty='0';d.value=Number(dec).toFixed(6);d.dispatchEvent(new Event('input',{bubbles:true}))}setTimeout(()=>{if(r){r.dataset.dirty='0';r.value=Number(ra).toFixed(6)}if(d){d.dataset.dirty='0';d.value=Number(dec).toFixed(6)}},50)}function catLoad(){setMsg('catMsg','Use Slew to Object','ok')}function catSlew(){let c=catSelected();if(!c){setMsg('catMsg','No catalog object selected','bad');return}if(!confirmAboveHorizonRaDec(c.ra,c.dec,'catMsg'))return;jsonAction('/webgoto_radec?ra_hours='+enc(Number(c.ra).toFixed(6))+'&dec_deg='+enc(Number(c.dec).toFixed(6)),'catMsg',function(){setTimeout(updateNow,1200)},'catalogSlew')}"));
+  server.sendContent(F("const catDSO=[{id:'M1',n:'Crab Nebula',ra:5.57556,dec:22.0145},{id:'M2',n:'Globular Cluster Aquarius',ra:21.5575,dec:-0.8233},{id:'M3',n:'Globular Cluster Canes Venatici',ra:13.7032,dec:28.3773},{id:'M5',n:'Globular Cluster Serpens',ra:15.3092,dec:2.2810},{id:'M8',n:'Lagoon Nebula',ra:18.0602,dec:-24.3867},{id:'M11',n:'Wild Duck Cluster',ra:18.8512,dec:-6.2700},{id:'M13',n:'Hercules Globular Cluster',ra:16.6949,dec:36.4613},{id:'M15',n:'Pegasus Globular Cluster',ra:21.5006,dec:12.2870},{id:'M16',n:'Eagle Nebula',ra:18.3122,dec:-13.8067},{id:'M17',n:'Omega/Swan Nebula',ra:18.3464,dec:-16.1767},{id:'M20',n:'Trifid Nebula',ra:18.0383,dec:-23.0300},{id:'M22',n:'Sagittarius Cluster',ra:18.6067,dec:-23.9047},{id:'M27',n:'Dumbbell Nebula',ra:19.9934,dec:22.7210},{id:'M31',n:'Andromeda Galaxy',ra:0.7123,dec:41.2692},{id:'M32',n:'Andromeda Companion',ra:0.7116,dec:40.8653},{id:'M33',n:'Triangulum Galaxy',ra:1.5641,dec:30.6602},{id:'M35',n:'Gemini Open Cluster',ra:6.1514,dec:24.3333},{id:'M36',n:'Auriga Open Cluster',ra:5.6025,dec:34.1408},{id:'M37',n:'Auriga Open Cluster',ra:5.8717,dec:32.5533},{id:'M38',n:'Auriga Open Cluster',ra:5.4786,dec:35.8550},{id:'M41',n:'Canis Major Open Cluster',ra:6.7667,dec:-20.7567},{id:'M42',n:'Orion Nebula',ra:5.5881,dec:-5.3911},{id:'M43',n:'De Mairan Nebula',ra:5.5933,dec:-5.2778},{id:'M44',n:'Beehive Cluster',ra:8.6665,dec:19.6667},{id:'M45',n:'Pleiades',ra:3.7900,dec:24.1167},{id:'M46',n:'Puppis Open Cluster',ra:7.6962,dec:-14.8100},{id:'M47',n:'Puppis Open Cluster',ra:7.6097,dec:-14.5000},{id:'M51',n:'Whirlpool Galaxy',ra:13.4979,dec:47.1952},{id:'M53',n:'Coma Globular Cluster',ra:13.2154,dec:18.1682},{id:'M57',n:'Ring Nebula',ra:18.8931,dec:33.0292},{id:'M64',n:'Black Eye Galaxy',ra:12.9455,dec:21.6827},{id:'M65',n:'Leo Triplet Galaxy',ra:11.3155,dec:13.0922},{id:'M66',n:'Leo Triplet Galaxy',ra:11.3375,dec:12.9915},{id:'M67',n:'Cancer Open Cluster',ra:8.8500,dec:11.8167},{id:'M78',n:'Orion Reflection Nebula',ra:5.7794,dec:0.0792},{id:'M81',n:'Bode Galaxy',ra:9.9259,dec:69.0653},{id:'M82',n:'Cigar Galaxy',ra:9.9312,dec:69.6797},{id:'M92',n:'Hercules Globular Cluster',ra:17.2854,dec:43.1365},{id:'M97',n:'Owl Nebula',ra:11.2466,dec:55.0190},{id:'M101',n:'Pinwheel Galaxy',ra:14.0535,dec:54.3489},{id:'M104',n:'Sombrero Galaxy',ra:12.6665,dec:-11.6231},{id:'M106',n:'Canes Venatici Galaxy',ra:12.3160,dec:47.3037},{id:'M108',n:'Surfboard Galaxy',ra:11.1919,dec:55.6741},{id:'M109',n:'Barred Spiral Galaxy',ra:11.9598,dec:53.3745},{id:'NGC457',n:'Owl/ET Cluster',ra:1.3208,dec:58.2900},{id:'NGC869',n:'Double Cluster h Persei',ra:2.3167,dec:57.1333},{id:'NGC884',n:'Double Cluster chi Persei',ra:2.3667,dec:57.1500},{id:'NGC7000',n:'North America Nebula',ra:20.9800,dec:44.3333},{id:'NGC6960',n:'Veil Nebula West',ra:20.7600,dec:30.7200},{id:'NGC6992',n:'Veil Nebula East',ra:20.9400,dec:31.7200},{id:'M4',n:'Cat Eye Globular Cluster',ra:16.3931,dec:-26.5258},{id:'M6',n:'Butterfly Cluster',ra:17.6725,dec:-32.2533},{id:'M7',n:'Ptolemy Cluster',ra:17.8975,dec:-34.7928},{id:'M10',n:'Globular Cluster Ophiuchus',ra:16.9525,dec:-4.1003},{id:'M12',n:'Globular Cluster Ophiuchus',ra:16.7873,dec:-1.9485},{id:'M34',n:'Perseus Open Cluster',ra:2.7000,dec:42.7833},{id:'M50',n:'Heart-Shaped Cluster',ra:7.0533,dec:-8.3378},{id:'M52',n:'Cassiopeia Open Cluster',ra:23.4058,dec:61.5933},{id:'M63',n:'Sunflower Galaxy',ra:13.2637,dec:42.0294},{id:'M76',n:'Little Dumbbell Nebula',ra:1.7050,dec:51.5756},{id:'M94',n:'Croc Eye Galaxy',ra:12.8481,dec:41.1203},{id:'M110',n:'Andromeda Companion',ra:0.6728,dec:41.6853},{id:'NGC2237',n:'Rosette Nebula',ra:6.5333,dec:5.0500},{id:'NGC2264',n:'Christmas Tree Cluster/Cone Nebula',ra:6.6833,dec:9.8833},{id:'NGC2392',n:'Eskimo Nebula',ra:7.4852,dec:20.9118},{id:'NGC3242',n:'Ghost of Jupiter',ra:10.4127,dec:-18.6411},{id:'NGC4565',n:'Needle Galaxy',ra:12.6060,dec:25.9877},{id:'NGC4631',n:'Whale Galaxy',ra:12.7042,dec:32.5415},{id:'NGC5907',n:'Splinter Galaxy',ra:15.2745,dec:56.3289},{id:'NGC6826',n:'Blinking Planetary',ra:19.7485,dec:50.5259},{id:'NGC6888',n:'Crescent Nebula',ra:20.2010,dec:38.3550},{id:'IC434',n:'Horsehead Nebula',ra:5.6833,dec:-2.4667},{id:'IC1805',n:'Heart Nebula',ra:2.5500,dec:61.4500},{id:'IC1848',n:'Soul Nebula',ra:2.8500,dec:60.4333}];const catStars=[{id:'Polaris',n:'Polaris',ra:2.5303,dec:89.2641},{id:'Sirius',n:'Sirius',ra:6.7525,dec:-16.7161},{id:'Canopus',n:'Canopus',ra:6.3992,dec:-52.6957},{id:'Arcturus',n:'Arcturus',ra:14.2610,dec:19.1825},{id:'Vega',n:'Vega',ra:18.6156,dec:38.7837},{id:'Capella',n:'Capella',ra:5.2782,dec:45.9980},{id:'Rigel',n:'Rigel',ra:5.2423,dec:-8.2016},{id:'Procyon',n:'Procyon',ra:7.6550,dec:5.2250},{id:'Betelgeuse',n:'Betelgeuse',ra:5.9195,dec:7.4071},{id:'Altair',n:'Altair',ra:19.8464,dec:8.8683},{id:'Aldebaran',n:'Aldebaran',ra:4.5987,dec:16.5093},{id:'Spica',n:'Spica',ra:13.4199,dec:-11.1614},{id:'Antares',n:'Antares',ra:16.4901,dec:-26.4320},{id:'Pollux',n:'Pollux',ra:7.7553,dec:28.0262},{id:'Fomalhaut',n:'Fomalhaut',ra:22.9608,dec:-29.6222},{id:'Deneb',n:'Deneb',ra:20.6905,dec:45.2803},{id:'Regulus',n:'Regulus',ra:10.1395,dec:11.9672},{id:'Castor',n:'Castor',ra:7.5767,dec:31.8883},{id:'Bellatrix',n:'Bellatrix',ra:5.4189,dec:6.3497},{id:'Elnath',n:'Elnath',ra:5.4382,dec:28.6075},{id:'Alnitak',n:'Alnitak',ra:5.6793,dec:-1.9426},{id:'Alnilam',n:'Alnilam',ra:5.6036,dec:-1.2019},{id:'Mintaka',n:'Mintaka',ra:5.5334,dec:-0.2991},{id:'Dubhe',n:'Dubhe',ra:11.0621,dec:61.7510},{id:'Mizar',n:'Mizar',ra:13.3988,dec:54.9254},{id:'Achernar',n:'Achernar',ra:1.6286,dec:-57.2368},{id:'Hadar',n:'Beta Centauri',ra:14.0637,dec:-60.3730},{id:'Acrux',n:'Alpha Crucis',ra:12.4433,dec:-63.0991},{id:'Gacrux',n:'Gamma Crucis',ra:12.5194,dec:-57.1132},{id:'Menkent',n:'Theta Centauri',ra:14.1114,dec:-36.3700},{id:'Rasalhague',n:'Alpha Ophiuchi',ra:17.5822,dec:12.5600},{id:'Kochab',n:'Beta Ursae Minoris',ra:14.8451,dec:74.1555},{id:'Alkaid',n:'Eta Ursae Majoris',ra:13.7923,dec:49.3133},{id:'Alioth',n:'Epsilon Ursae Majoris',ra:12.9005,dec:55.9598},{id:'Alcor',n:'Alcor',ra:13.4204,dec:54.9879},{id:'Alphecca',n:'Alpha Coronae Borealis',ra:15.5781,dec:26.7147},{id:'Rasalgethi',n:'Alpha Herculis',ra:17.2441,dec:14.3903},{id:'Enif',n:'Epsilon Pegasi',ra:21.7364,dec:9.8750},{id:'Scheat',n:'Beta Pegasi',ra:23.0629,dec:28.0828},{id:'Markab',n:'Alpha Pegasi',ra:23.0793,dec:15.2053},{id:'Mirach',n:'Beta Andromedae',ra:1.1622,dec:35.6206},{id:'Almach',n:'Gamma Andromedae',ra:2.0649,dec:42.3297},{id:'Hamal',n:'Alpha Arietis',ra:2.1195,dec:23.4624},{id:'Mirfak',n:'Alpha Persei',ra:3.4054,dec:49.8612},{id:'Algol',n:'Beta Persei',ra:3.1361,dec:40.9556}];const catSolar=['Sun','Moon','Mercury','Venus','Mars','Jupiter','Saturn','Uranus','Neptune'];const catExtraCompact=`NGC869|Double Cluster h Persei|23300|571330|open^NGC884|Double Cluster chi Persei|23667|571500|open^NGC457|Owl Cluster|13167|582830|open^NGC663|Cassiopeia Open Cluster|17667|612170|open^NGC752|Andromeda Open Cluster|19583|377830|open^NGC7789|Caroline Rose Cluster|239583|567170|open^NGC7000|North America Nebula|209667|443330|nebula^IC5070|Pelican Nebula|208333|443670|nebula^NGC6960|Western Veil Nebula|207667|307000|nebula^NGC6992|Eastern Veil Nebula|209333|317170|nebula^NGC7635|Bubble Nebula|233333|612000|nebula^NGC281|Pacman Nebula|8833|566330|nebula^NGC1499|California Nebula|40000|366330|nebula^NGC2024|Flame Nebula|57000|-18500|nebula^NGC1977|Running Man Nebula|55917|-48500|nebula^NGC2174|Monkey Head Nebula|61500|206500|nebula^NGC2359|Thor's Helmet|73167|-132170|nebula^NGC3372|Carina Nebula|107500|-598670|nebula^NGC3603|Southern Nebula Cluster|112500|-612670|nebula^NGC6188|Fighting Dragons Nebula|166667|-487670|nebula^NGC6334|Cat's Paw Nebula|173333|-361170|nebula^NGC6357|Lobster Nebula|174000|-342000|nebula^M6|Butterfly Cluster|176683|-322170|open^M7|Ptolemy Cluster|178975|-348170|open^M10|Globular Cluster Ophiuchus|169517|-41000|globular^M12|Globular Cluster Ophiuchus|167875|-19500|globular^M14|Globular Cluster Ophiuchus|176267|-32450|globular^M19|Globular Cluster Ophiuchus|170438|-262670|globular^M21|Sagittarius Open Cluster|180700|-225000|open^M23|Sagittarius Open Cluster|179500|-190170|open^M24|Sagittarius Star Cloud|182667|-184830|open^M25|Sagittarius Open Cluster|185300|-191170|open^M26|Scutum Open Cluster|187517|-93830|open^M28|Globular Cluster Sagittarius|184100|-248670|globular^M29|Cygnus Open Cluster|203983|385330|open^M30|Globular Cluster Capricornus|216728|-231800|globular^M34|Perseus Open Cluster|27000|427830|open^M39|Cygnus Open Cluster|215333|484330|open^M40|Winnecke 4 Double Star|123700|580830|star^M48|Hydra Open Cluster|82283|-57500|open^M50|Monoceros Open Cluster|70500|-83330|open^M52|Cassiopeia Open Cluster|234000|616000|open^M54|Globular Cluster Sagittarius|189175|-304830|globular^M55|Globular Cluster Sagittarius|196667|-309670|globular^M56|Globular Cluster Lyra|192767|301830|globular^M69|Globular Cluster Sagittarius|185231|-323480|globular^M70|Globular Cluster Sagittarius|187202|-322930|globular^M71|Sagitta Globular Cluster|198960|187790|globular^M72|Globular Cluster Aquarius|208910|-125370|globular^M73|Aquarius Asterism|209833|-126330|open^M75|Globular Cluster Sagittarius|201013|-219220|globular^M79|Globular Cluster Lepus|54029|-245240|globular^M80|Globular Cluster Scorpius|162830|-229760|globular^M107|Globular Cluster Ophiuchus|165422|-130540|globular^M108|Surfboard Galaxy|111919|556740|galaxy^M109|Barred Spiral Galaxy|119599|533750|galaxy^NGC253|Sculptor Galaxy|7925|-252880|galaxy^NGC288|Sculptor Globular Cluster|8783|-265830|globular^NGC891|Edge-on Galaxy Andromeda|23758|423500|galaxy^NGC1023|Perseus Lenticular Galaxy|26767|390630|galaxy^NGC1232|Eridanus Spiral Galaxy|31620|-205790|galaxy^NGC1300|Barred Spiral Galaxy|33319|-194110|galaxy^NGC1316|Fornax A Galaxy|33783|-372080|galaxy^NGC1365|Great Barred Spiral Galaxy|35600|-361400|galaxy^NGC2403|Camelopardalis Galaxy|76150|656020|galaxy^NGC2683|UFO Galaxy|88775|334210|galaxy^NGC2903|Leo Galaxy|95333|215000|galaxy^NGC3115|Spindle Galaxy|100872|-77180|galaxy^NGC3521|Bubble Galaxy|110950|-350|galaxy^NGC3628|Hamburger Galaxy|113380|135890|galaxy^NGC4038|Antennae Galaxies|120314|-188670|galaxy^NGC4244|Silver Needle Galaxy|122939|378070|galaxy^NGC4449|Canes Venatici Galaxy|124698|440940|galaxy^NGC4725|One-armed Spiral Galaxy|128400|255010|galaxy^NGC5128|Centaurus A|134240|-430190|galaxy^NGC5139|Omega Centauri|134467|-474790|globular^NGC5195|M51 Companion|134990|472660|galaxy^NGC5236|Southern Pinwheel M83|136167|-298660|galaxy^NGC5986|Lupus Globular Cluster|157700|-377860|globular^NGC6144|Scorpius Globular Cluster|164500|-260230|globular^NGC6231|Northern Jewel Box|169000|-418000|open^NGC6543|Cat's Eye Nebula|179710|666330|planetary_nebula^NGC6572|Blue Racquetball Nebula|182010|68530|planetary_nebula^NGC6720|Ring Nebula M57|188931|330290|planetary_nebula^NGC6752|Pavo Globular Cluster|191767|-599840|globular^NGC7662|Blue Snowball Nebula|234310|425350|planetary_nebula^IC342|Hidden Galaxy|37800|680960|galaxy^IC1396|Elephant Trunk Nebula|216500|575000|nebula^IC5146|Cocoon Nebula|218917|472670|nebula^B33|Horsehead Dark Nebula|56833|-24670|nebula^Barnard33|Horsehead Nebula|56833|-24670|nebula^Caldwell14|Double Cluster|23500|571330|open^Caldwell20|North America Nebula|209667|443330|nebula^Caldwell33|Eastern Veil Nebula|209333|317170|nebula^Caldwell34|Western Veil Nebula|207667|307000|nebula^Caldwell49|Rosette Nebula|65333|50500|nebula^Caldwell63|Helix Nebula|224939|-208370|planetary_nebula^Caldwell76|Centaurus A|134240|-430190|galaxy^Caldwell80|Omega Centauri|134467|-474790|globular^Caldwell92|Carina Nebula|107500|-598670|nebula^Caldwell93|Jewel Box Cluster|128833|-603670|open`;function catDecodeExtra(s){return s.split('^').filter(Boolean).map(r=>{let p=r.split('|');return{id:p[0],n:p[1],ra:Number(p[2])/10000,dec:Number(p[3])/10000,k:p[4]||'other'}})}const catExtra=catDecodeExtra(catExtraCompact);/* BSC5_GENERATED_BEGIN */const catBSC=[];let catBSCLoaded=false,catBSCLoading=false;function catBscCount(){return catBSC.length}function catDecodeBscText(s){return s.split('^').filter(Boolean).map(r=>{let p=r.split('|');let hr=p[0],m=Number(p[4])/100;return{id:'HR'+hr,n:(p[1]||('HR'+hr))+' mag '+m.toFixed(2),ra:Number(p[2])/10000,dec:Number(p[3])/10000,mag:m,k:'star'}})}async function loadBSC5(){if(catBSCLoaded)return true;if(catBSCLoading)return false;catBSCLoading=true;setText('bscCount','loading...');try{let t=await getText('/bsc5_data');let a=catDecodeBscText(t);catBSC.splice(0,catBSC.length,...a);catBSCLoaded=true;setText('bscCount',String(catBSC.length));return true}catch(e){setText('bscCount','load failed');return false}finally{catBSCLoading=false}}/* BSC5_GENERATED_END */function catBscCount(){return typeof catBSC!=='undefined'?catBSC.length:0}function degNorm(x){x=x%360;if(x<0)x+=360;return x}function rad(d){return d*Math.PI/180}function deg(r){return r*180/Math.PI}function jdNow(){let d=new Date();return d.getTime()/86400000+2440587.5}function sunRaDec(){let jd=jdNow(),n=jd-2451545.0,L=degNorm(280.460+0.9856474*n),g=degNorm(357.528+0.9856003*n),lam=degNorm(L+1.915*Math.sin(rad(g))+0.020*Math.sin(rad(2*g))),eps=23.439-0.0000004*n;let ra=deg(Math.atan2(Math.cos(rad(eps))*Math.sin(rad(lam)),Math.cos(rad(lam))))/15;if(ra<0)ra+=24;let dec=deg(Math.asin(Math.sin(rad(eps))*Math.sin(rad(lam))));return{ra:ra,dec:dec,n:'Sun',id:'Sun',approx:true}}function moonRaDec(){let jd=jdNow(),d=jd-2451543.5,N=degNorm(125.1228-0.0529538083*d),i=5.1454,w=degNorm(318.0634+0.1643573223*d),a=60.2666,e=0.054900,M=degNorm(115.3654+13.0649929509*d);let E=rad(M)+e*Math.sin(rad(M))*(1+e*Math.cos(rad(M)));let xv=a*(Math.cos(E)-e),yv=a*(Math.sqrt(1-e*e)*Math.sin(E));let v=deg(Math.atan2(yv,xv)),r=Math.sqrt(xv*xv+yv*yv);let xh=r*(Math.cos(rad(N))*Math.cos(rad(v+w))-Math.sin(rad(N))*Math.sin(rad(v+w))*Math.cos(rad(i)));let yh=r*(Math.sin(rad(N))*Math.cos(rad(v+w))+Math.cos(rad(N))*Math.sin(rad(v+w))*Math.cos(rad(i)));let zh=r*(Math.sin(rad(v+w))*Math.sin(rad(i)));let lon=degNorm(deg(Math.atan2(yh,xh))),lat=deg(Math.atan2(zh,Math.sqrt(xh*xh+yh*yh)));let n=jd-2451545.0,eps=23.439-0.0000004*n;let xe=Math.cos(rad(lon))*Math.cos(rad(lat));let ye=Math.sin(rad(lon))*Math.cos(rad(lat))*Math.cos(rad(eps))-Math.sin(rad(lat))*Math.sin(rad(eps));let ze=Math.sin(rad(lon))*Math.cos(rad(lat))*Math.sin(rad(eps))+Math.sin(rad(lat))*Math.cos(rad(eps));let ra=deg(Math.atan2(ye,xe))/15;if(ra<0)ra+=24;let dec=deg(Math.atan2(ze,Math.sqrt(xe*xe+ye*ye)));return{ra:ra,dec:dec,n:'Moon',id:'Moon',approx:true}}function simpleSolar(name){if(name==='Sun')return sunRaDec();if(name==='Moon')return moonRaDec();let base={Mercury:[4.092,252.3,7],Venus:[1.602,181.9,3.4],Mars:[0.524,355.4,1.85],Jupiter:[0.0831,34.4,1.3],Saturn:[0.0335,50.1,2.5],Uranus:[0.0117,314.0,0.8],Neptune:[0.006,304.0,1.8]};let b=base[name];if(!b)return null;let jd=jdNow(),n=jd-2451545.0,lon=degNorm(b[1]+b[0]*n),eps=23.439-0.0000004*n;let ra=deg(Math.atan2(Math.cos(rad(eps))*Math.sin(rad(lon)),Math.cos(rad(lon))))/15;if(ra<0)ra+=24;let dec=deg(Math.asin(Math.sin(rad(eps))*Math.sin(rad(lon))));return{ra:ra,dec:dec,n:name,id:name,approx:true}}function catKind(o){if(o&&o.k)return o.k;let n=((o.n||'')+' '+(o.id||'')).toLowerCase();if(n.includes('globular'))return'globular';if(n.includes('open cluster')||n.includes('cluster'))return'open';if(n.includes('planetary')||n.includes('dumbbell')||n.includes('ring nebula')||n.includes('eskimo')||n.includes('ghost of jupiter')||n.includes('blinking'))return'planetary_nebula';if(n.includes('galaxy')||n.includes('andromeda')||n.includes('whirlpool')||n.includes('sombrero')||n.includes('pinwheel')||n.includes('needle')||n.includes('whale'))return'galaxy';if(n.includes('nebula')||n.includes('horsehead')||n.includes('rosette')||n.includes('heart')||n.includes('soul')||n.includes('veil'))return'nebula';return'other'}function catAllRows(){let a=[];catSolar.forEach(x=>a.push({id:x,n:x,src:'solar'}));catDSO.forEach(x=>a.push(Object.assign({src:'dso'},x)));catExtra.forEach(x=>a.push(Object.assign({src:'extra'},x)));catStars.forEach(x=>a.push(Object.assign({src:'star'},x)));catBSC.forEach(x=>a.push(Object.assign({src:'bsc'},x)));return a}function mountRaDecNow(){if(!lastStatus||!lastStatus.cacheValid)return null;let raH=Number(lastStatus.raHours),dec=Number(lastStatus.decDeg);if(!isFinite(raH)||!isFinite(dec))return null;return{raH:((raH%24)+24)%24,dec:dec}}function catAngularDistanceDeg(x){let m=mountRaDecNow();if(!m||!x||!isFinite(x.ra)||!isFinite(x.dec))return 9999;let ra1=m.raH*Math.PI/12,ra2=Number(x.ra)*Math.PI/12,d1=m.dec*Math.PI/180,d2=Number(x.dec)*Math.PI/180;let c=Math.sin(d1)*Math.sin(d2)+Math.cos(d1)*Math.cos(d2)*Math.cos(ra1-ra2);return Math.acos(Math.max(-1,Math.min(1,c)))*180/Math.PI}function catIdentifyPool(){let a=catSolar.map(x=>simpleSolar(x)).filter(x=>x&&isFinite(x.ra)&&isFinite(x.dec)).map(x=>Object.assign({src:'solar'},x)).concat(catDSO.map(x=>Object.assign({src:'dso'},x))).concat(catExtra.map(x=>Object.assign({src:'extra'},x))).concat(catStars.map(x=>Object.assign({src:'star'},x)));if(catBSCLoaded)a=a.concat(catBSC.map(x=>Object.assign({src:'bsc'},x)));return a}let lastPointingIdKey='';function autoUpdatePointingId(){if(!lastStatus||!lastStatus.cacheValid)return;let k=Number(lastStatus.raHours).toFixed(4)+','+Number(lastStatus.decDeg).toFixed(3);if(k===lastPointingIdKey)return;lastPointingIdKey=k;if(typeof identifyPointingNow==='function')identifyPointingNow()}function sameCatalogObject(a,b){if(!a||!b)return false;return (a.src||'dso')===(b.src||'dso')&&a.id===b.id}function catalogShortLabel(x){return x?x.id+(x.n&&x.n!==x.id?' - '+x.n:''):'?'}function identifyPointingNow(){let m=mountRaDecNow(),e=id('nearestInfo'),box=id('pointingIdBox'),s=id('nearestSelect');if(s)s.innerHTML='';let nc=id('nearCount');if(nc)nc.textContent='0';if(!m){if(box)box.value='waiting for valid mount RA/Dec cache';if(e)e.innerHTML='Pointing ID: waiting for valid mount RA/Dec cache';return}if(!catBSCLoaded&&!catBSCLoading){loadBSC5().then(()=>{lastPointingIdKey='';identifyPointingNow();catPopulate()})}let a=catIdentifyPool().map(x=>Object.assign({},x,{dist:catAngularDistanceDeg(x)})).filter(x=>isFinite(x.dist)&&x.dist<9999).sort((x,y)=>x.dist-y.dist);let best=a[0];if(!best){if(box)box.value='no catalog match yet';if(e)e.innerHTML='Pointing ID: no catalog match yet';return}if(box)box.value=catOptionText(best);let nr=id('nearRadius'),rad=nr?Number(nr.value):10;if(!isFinite(rad)||rad<=0)rad=10;let near=a.filter(x=>!sameCatalogObject(x,best)&&isFinite(x.dist)&&x.dist<=rad);if(s){let nc=id('nearCount');if(nc)nc.textContent=String(near.length);let ph=document.createElement('option');ph.value='';ph.textContent=near.length?'Select a nearby object':'No nearby objects inside radius';ph.selected=true;s.appendChild(ph);near.forEach((x,i)=>{let op=document.createElement('option');op.value=(x.src||'dso')+':'+x.id;op.textContent=(i===0?'BEST: ':'')+catNearestOptionText(x);s.appendChild(op)})}if(e)e.innerHTML='<b>Pointing ID:</b> '+catalogShortLabel(best)+'<br><b>Mount RA/Dec used:</b> '+m.raH.toFixed(6)+' h / '+m.dec.toFixed(6)+' deg<br><b>Distance:</b> '+best.dist.toFixed(2)+' deg'}function catSortAndLimit(a){let sm=id('cat_sort'),sort=sm?sm.value:'brightness';if(sort==='name')a.sort((x,y)=>(x.n||x.id||'').localeCompare(y.n||y.id||''));else if(sort==='visibility')a.sort((x,y)=>{let ax=catAltAzFromRaDec(x.ra,x.dec),ay=catAltAzFromRaDec(y.ra,y.dec);let va=((ax&&isFinite(ax.alt))?ax.alt:-999),vb=((ay&&isFinite(ay.alt))?ay.alt:-999);return vb-va});else a.sort((x,y)=>(isFinite(x.mag)?x.mag:99)-(isFinite(y.mag)?y.mag:99));window.catTotalBeforeLimit=a.length;return a}function catBaseArrayForGroup(v){let a=[];if(v==='solar')a=catSolar.map(x=>({id:x,n:x,src:'solar'}));else if(v==='stars')a=catStars.map(x=>Object.assign({src:'star'},x));else if(v==='bsc'){if(!catBSCLoaded&&!catBSCLoading)loadBSC5().then(()=>{identifyPointingNow();catPopulate()});a=catBSC.map(x=>Object.assign({src:'bsc'},x));}else{a=catDSO.map(x=>Object.assign({src:'dso'},x)).concat(catExtra.map(x=>Object.assign({src:'extra'},x)));if(v==='galaxy'||v==='nebula'||v==='planetary_nebula'||v==='globular'||v==='open')a=a.filter(x=>catKind(x)===v);}return a}function catArray(){let g=id('cat_group'),v=g?g.value:'messier',q=(id('cat_search')?id('cat_search').value:'').toLowerCase();let a=[];if(q){a=catAllRows().filter(x=>(x.id+' '+(x.n||'')).toLowerCase().includes(q));}else a=catBaseArrayForGroup(v);return catSortAndLimit(a)}window.catVisibleOnly=false;function catVisibleNow(c){let aa=catAltAzFromRaDec(c.ra,c.dec);if(!aa||aa.alt<0)return false;if(!lastStatus||!lastStatus.siteValid||!lastStatus.timeValid)return false;let lat=Number(lastStatus.latitude)*Math.PI/180,dec=Number(c.dec)*Math.PI/180,cLat=Math.cos(lat),cDec=Math.cos(dec);if(!isFinite(lat)||!isFinite(dec)||Math.abs(cLat)<1e-6||Math.abs(cDec)<1e-6)return false;let cosH=(0-Math.sin(lat)*Math.sin(dec))/(cLat*cDec);if(cosH<-1)return true;if(cosH>1)return false;let H=Math.acos(Math.max(-1,Math.min(1,cosH)))*12/Math.PI,lst=lstHours();if(!isFinite(lst))return false;let hoursUntilSet=(((Number(c.ra)+H-lst)%24)+24)%24/1.00273790935;return hoursUntilSet>0.02}function catToggleVisible(){}function localTzAbbr(){if(!lastStatus)return'';let off=Number(lastStatus.utcOffsetMinutes);if(!isFinite(off))return'';if(off===-420)return'MST';if(off===-360)return'MDT';let sg=off>=0?'+':'-',a=Math.abs(off),h=Math.floor(a/60),m=a%60;return'UTC'+sg+String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')}function eventBaseMs(dayOff){if(!lastStatus)return NaN;let off=Number(lastStatus.utcOffsetMinutes)||0;return Date.UTC(Number(lastStatus.localYear),Number(lastStatus.localMonth)-1,Number(lastStatus.localDay)+dayOff)-off*60000}function eventFmt(ms,base){let off=Number(lastStatus.utcOffsetMinutes)||0,d=new Date(ms+off*60000),b=new Date(base+off*60000),h=d.getUTCHours(),m=d.getUTCMinutes(),ap=h>=12?'PM':'AM',hh=h%12;if(!hh)hh=12;let suf=d.getUTCDate()!==b.getUTCDate()?' +1':'';return hh+':'+String(m).padStart(2,'0')+' '+ap+suf}function sunMoonEvents(kind){if(!lastStatus||!lastStatus.siteValid||!lastStatus.timeValid)return null;let lat=Number(lastStatus.latitude),lon=Number(lastStatus.longitude);if(!isFinite(lat)||!isFinite(lon))return null;let r=Math.PI/180,dayMs=864e5,J1970=2440588,J2000=2451545,toJ=t=>t/dayMs-0.5+J1970,fromJ=j=>(j+0.5-J1970)*dayMs,toD=t=>toJ(t)-J2000,lw=-lon*r,phi=lat*r,ob=23.4397*r;function ra(l,b){return Math.atan2(Math.sin(l)*Math.cos(ob)-Math.tan(b)*Math.sin(ob),Math.cos(l))}function dec(l,b){return Math.asin(Math.sin(b)*Math.cos(ob)+Math.cos(b)*Math.sin(ob)*Math.sin(l))}function sid(d){return r*(280.16+360.9856235*d)-lw}function alt(H,d){return Math.asin(Math.sin(phi)*Math.sin(d)+Math.cos(phi)*Math.cos(d)*Math.cos(H))}function refr(h){if(h<0)h=0;return 0.0002967/Math.tan(h+0.00312536/(h+0.08901179))}function sunC(d){let M=r*(357.5291+0.98560028*d),C=r*(1.9148*Math.sin(M)+0.02*Math.sin(2*M)+0.0003*Math.sin(3*M)),P=r*102.9372,L=M+C+P+Math.PI;return{M:M,L:L,dec:dec(L,0),ra:ra(L,0)}}function moonC(d){let L=r*(218.316+13.176396*d),M=r*(134.963+13.064993*d),F=r*(93.272+13.22935*d),l=L+r*6.289*Math.sin(M),b=r*5.128*Math.sin(F);return{ra:ra(l,b),dec:dec(l,b)}}function moonAlt(t){let d=toD(t),c=moonC(d),h=alt(sid(d)-c.ra,c.dec);return h+refr(h)}function solar(base){let d=toD(base),n=Math.round(d-0.0009-lw/(2*Math.PI)),ds=0.0009+lw/(2*Math.PI)+n,c=sunC(ds),Jnoon=J2000+ds+0.0053*Math.sin(c.M)-0.0069*Math.sin(2*c.L),w=Math.acos((Math.sin(-0.833*r)-Math.sin(phi)*Math.sin(c.dec))/(Math.cos(phi)*Math.cos(c.dec))),a=w/(2*Math.PI),Jset=J2000+ds+a+0.0053*Math.sin(c.M)-0.0069*Math.sin(2*c.L),Jrise=Jnoon-(Jset-Jnoon);return{rise:fromJ(Jrise),set:fromJ(Jset)}}function moonDay(base){let hc=0.133*r,h0=moonAlt(base)-hc,rise=null,set=null;for(let i=1;i<=24;i+=2){let h1=moonAlt(base+i*3600e3)-hc,h2=moonAlt(base+(i+1)*3600e3)-hc,a=(h0+h2)/2-h1,b=(h2-h0)/2,xe=-b/(2*a),ye=(a*xe+b)*xe+h1,D=b*b-4*a*h1,n=0,x1=0,x2=0;if(D>=0){let dx=Math.sqrt(D)/(Math.abs(a)*2);x1=xe-dx;x2=xe+dx;if(Math.abs(x1)<=1)n++;if(Math.abs(x2)<=1)n++;if(x1<-1)x1=x2}if(n===1){if(h0<0)rise=base+(i+x1)*3600e3;else set=base+(i+x1)*3600e3}else if(n===2){rise=base+(i+(ye<0?x2:x1))*3600e3;set=base+(i+(ye<0?x1:x2))*3600e3}if(rise&&set)break;h0=h2}return{rise:rise,set:set}}let base=eventBaseMs(0);if(kind==='Sun'){let e=solar(base);return{short:'R '+eventFmt(e.rise,base)+' S '+eventFmt(e.set,base),detail:'Rise/Set: sunrise '+eventFmt(e.rise,base)+' / sunset '+eventFmt(e.set,base)}}if(kind==='Moon'){let e=moonDay(base);if(!e.rise)e.rise=moonDay(eventBaseMs(1)).rise;if(!e.set)e.set=moonDay(eventBaseMs(1)).set;return{short:'R '+(e.rise?eventFmt(e.rise,base):'none')+' S '+(e.set?eventFmt(e.set,base):'none'),detail:'Rise/Set: moonrise '+(e.rise?eventFmt(e.rise,base):'none')+' / moonset '+(e.set?eventFmt(e.set,base):'none')}}return null}function catRiseSet(c,decArg){if(!lastStatus||!lastStatus.siteValid||!lastStatus.timeValid)return null;if(c&&typeof c==='object'&&(c.id==='Sun'||c.id==='Moon'))return sunMoonEvents(c.id);let raHours=typeof c==='object'?c.ra:c,decDeg=typeof c==='object'?c.dec:decArg;let tz=localTzAbbr(),z=tz?' '+tz:'',lat=Number(lastStatus.latitude)*Math.PI/180,dec=Number(decDeg)*Math.PI/180,cLat=Math.cos(lat),cDec=Math.cos(dec);if(!isFinite(lat)||!isFinite(dec)||Math.abs(cLat)<1e-6||Math.abs(cDec)<1e-6)return null;let cosH=(0-Math.sin(lat)*Math.sin(dec))/(cLat*cDec);if(cosH>1)return{short:'never rises',detail:'Rise/Set: never rises at current site'};if(cosH<-1)return{short:'circumpolar',detail:'Rise/Set: circumpolar at current site'};let H=Math.acos(Math.max(-1,Math.min(1,cosH)))*12/Math.PI,lst=lstHours();if(!isFinite(lst))return null;function p(n){return String(n).padStart(2,'0')}function at(targetLst){let dh=(((targetLst-lst)%24)+24)%24/1.00273790935,now=Number(lastStatus.localHour)*3600+Number(lastStatus.localMinute)*60+Number(lastStatus.localSecond),sec=Math.round((now+dh*3600)%86400);if(sec<0)sec+=86400;return p(Math.floor(sec/3600))+':'+p(Math.floor((sec%3600)/60))}let rr=at(Number(raHours)-H),ss=at(Number(raHours)+H);return{short:'R '+rr+z+' S '+ss+z,detail:'Rise/Set: next rise '+rr+z+' / next set '+ss+z}}function catAltAzShort(c){let aa=c?catAltAzFromRaDec(c.ra,c.dec):null;if(aa&&isFinite(aa.alt)&&isFinite(aa.az))return'Alt '+Number(aa.alt).toFixed(1)+' Az '+Number(aa.az).toFixed(1);return'Alt ? Az ?'}function catOptionText(x){let c=x.src==='solar'?simpleSolar(x.id):x;let t=x.id+(x.n&&x.n!==x.id?' - '+x.n:'');if(c)t+=' | '+catAltAzShort(c);let rs=c?catRiseSet(c):null;if(rs)t+=' | '+rs.short;return t}function catNearestOptionText(x){let t=catOptionText(x);if(isFinite(x.dist)&&x.dist<9999)t+=' | '+x.dist.toFixed(2)+' deg away';return t}function catRefreshLabels(){let o=id('cat_obj');if(!o)return;let arr=catArray(),m={};arr.forEach(x=>{m[(x.src||'dso')+':'+x.id]=catOptionText(x)});for(let i=0;i<o.options.length;i++){let v=o.options[i].value;if(m[v])o.options[i].textContent=m[v]}}function catPopulate(){setText('bscCount',String(catBscCount()));let o=id('cat_obj');if(!o)return;let arr=catArray();let old=o.value;o.innerHTML='';arr.forEach(x=>{let op=document.createElement('option');let c=x.src==='solar'?simpleSolar(x.id):x,aa=c?catAltAzFromRaDec(c.ra,c.dec):null;op.value=(x.src||'dso')+':'+x.id;op.textContent=catOptionText(x);if(aa&&isFinite(aa.alt)&&aa.alt<0){op.style.color='#777';op.style.backgroundColor='#222'}o.appendChild(op)});setText('catShown',String(arr.length));setText('catTotal',String(window.catTotalBeforeLimit||arr.length));if(old){for(let i=0;i<o.options.length;i++){if(o.options[i].value===old){o.selectedIndex=i;break}}}if(o.selectedIndex<0&&o.options.length>0)o.selectedIndex=0;catUpdate()}function catSelected(){let o=id('cat_obj');if(!o||!o.value)return null;let p=o.value.split(':'),src=p[0],v=p.slice(1).join(':');if(src==='solar')return simpleSolar(v);if(src==='star')return catStars.find(x=>x.id===v);if(src==='bsc')return catBSC.find(x=>x.id===v);if(src==='extra')return catExtra.find(x=>x.id===v);return catDSO.find(x=>x.id===v)}function catSetInfo(s){let e=document.getElementById('cat_info');if(!e)return;e.innerHTML=s}function hms(ra){ra=((Number(ra)%24)+24)%24;let h=Math.floor(ra),m=Math.floor((ra-h)*60),s=(((ra-h)*60-m)*60);return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+s.toFixed(1).padStart(4,'0')}function dms(dec){let d0=Number(dec),sg=d0<0?'-':'+';d0=Math.abs(d0);let d=Math.floor(d0),m=Math.floor((d0-d)*60),s=(((d0-d)*60-m)*60);return sg+String(d).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+s.toFixed(0).padStart(2,'0')}function catAltAzFromRaDec(raHours,decDeg){if(!lastStatus)return null;let lat=Number(lastStatus.latitude),lon=Number(lastStatus.longitude),yr=Number(lastStatus.localYear),mo=Number(lastStatus.localMonth),dy=Number(lastStatus.localDay),hr=Number(lastStatus.localHour),mi=Number(lastStatus.localMinute),se=Number(lastStatus.localSecond);if(!isFinite(lat)||!isFinite(lon)||!isFinite(yr)||!isFinite(mo)||!isFinite(dy)||!isFinite(hr)||!isFinite(mi)||!isFinite(se))return null;function d2r(d){return d*Math.PI/180}function r2d(r){return r*180/Math.PI}let off=Number(lastStatus.utcOffsetMinutes||0),utcMs=Date.UTC(yr,mo-1,dy,hr,mi,se)-off*60000,jd=utcMs/86400000+2440587.5,T=(jd-2451545.0)/36525.0,gmst=280.46061837+360.98564736629*(jd-2451545.0)+0.000387933*T*T-(T*T*T)/38710000.0;gmst=((gmst%360)+360)%360;let lst=((gmst+lon)%360+360)%360,raDeg=((Number(raHours)*15)%360+360)%360,ha=((lst-raDeg)%360+360)%360;if(ha>180)ha-=360;let haR=d2r(ha),decR=d2r(Number(decDeg)),latR=d2r(lat),sinAlt=Math.sin(decR)*Math.sin(latR)+Math.cos(decR)*Math.cos(latR)*Math.cos(haR);sinAlt=Math.max(-1,Math.min(1,sinAlt));let alt=r2d(Math.asin(sinAlt)),cosAz=(Math.sin(decR)-Math.sin(d2r(alt))*Math.sin(latR))/(Math.cos(d2r(alt))*Math.cos(latR));cosAz=Math.max(-1,Math.min(1,cosAz));let az=r2d(Math.acos(cosAz));if(Math.sin(haR)>0)az=360-az;az=((az%360)+360)%360;return{alt:alt,az:az}}function catUpdate(){let c=catSelected();if(!c){catSetInfo('RA ? / Dec ?<br>Sky Alt ? / Az ?<br>Mount Alt ? / Az ?');return}let aa=catAltAzFromRaDec(c.ra,c.dec);let coord='RA '+hms(c.ra)+' h / Dec '+dms(c.dec)+' deg<br>Sky Alt '+(aa?Number(aa.alt).toFixed(2):'?')+' deg / Az '+(aa?Number(aa.az).toFixed(2):'?')+' deg';coord+='<br>Mount Alt '+(lastStatus&&lastStatus.altAzCacheValid?Number(lastStatus.altDeg).toFixed(2):'?')+' deg / Az '+(lastStatus&&lastStatus.altAzCacheValid?Number(lastStatus.azDeg).toFixed(2):'?')+' deg';if(c.approx)coord+=' APPROX ephemeris';catSetInfo(coord)}function groupForCatalogItem(c){let src=c?(c.src||'dso'):'dso';if(src==='bsc')return'bsc';if(src==='star')return'stars';if(src==='solar')return'solar';let k=catKind(c);if(k==='galaxy'||k==='nebula'||k==='planetary_nebula'||k==='globular'||k==='open')return k;return'messier'}function forceObjectPulldownTo(c){if(!c)return false;let o=id('cat_obj');if(!o)return false;let val=(c.src||'dso')+':'+c.id;for(let i=0;i<o.options.length;i++){if(o.options[i].value===val){o.selectedIndex=i;catUpdate();return true}}return false}function selectNearestCandidate(){let s=id('nearestSelect');if(!s||!s.value)return;let p=s.value.split(':'),src=p[0],objId=p.slice(1).join(':'),a=catIdentifyPool();let c=a.find(x=>(x.src||'dso')===src&&x.id===objId);if(!c)return;let g=id('cat_group');if(g){let gv=groupForCatalogItem(c);if(g.value!==gv)g.value=gv}let search=id('cat_search');if(search)search.value='';catPopulate();if(!forceObjectPulldownTo(c)){let search2=id('cat_search');if(search2)search2.value=c.id;catPopulate();forceObjectPulldownTo(c)}}function setRaDecRaw(ra,dec){let r=document.getElementById('ra_hours'),d=document.getElementById('dec_deg');gotoRaDecDirty=false;if(r){r.dataset.dirty='0';r.value=Number(ra).toFixed(6);r.dispatchEvent(new Event('input',{bubbles:true}))}if(d){d.dataset.dirty='0';d.value=Number(dec).toFixed(6);d.dispatchEvent(new Event('input',{bubbles:true}))}setTimeout(()=>{if(r){r.dataset.dirty='0';r.value=Number(ra).toFixed(6)}if(d){d.dataset.dirty='0';d.value=Number(dec).toFixed(6)}},50)}function catLoad(){setMsg('catMsg','Use GOTO Object','ok')}function catSlew(){let c=catSelected();if(!c){setMsg('catMsg','No catalog object selected','bad');return}if(!confirmAboveHorizonRaDec(c.ra,c.dec,'catMsg'))return;jsonAction('/webgoto_radec?ra_hours='+enc(Number(c.ra).toFixed(6))+'&dec_deg='+enc(Number(c.dec).toFixed(6)),'catMsg',function(){setTimeout(updateNow,1200)},'catalogSlew')}"));
   server.sendContent(F("let lastStatus=null,targetsInitialized=false;function targetFieldsLocked(){return false}function lockTargetFields(ms){}function setText(n,v){let e=id(n);if(e)e.textContent=v}function setVal(n,v,fix){let e=id(n);if(!e||v===undefined||v===null||Number.isNaN(v))return;if(e.dataset.dirty==='1'||document.activeElement===e)return;if(fix!==undefined&&typeof v==='number')e.value=v.toFixed(fix);else e.value=v}function setChecked(n,v){let e=id(n);if(!e)return;if(e.dataset.dirty==='1'||document.activeElement===e)return;e.checked=!!v}function markDirty(){this.dataset.dirty='1'}function markRaDecDirty(){gotoRaDecDirty=true;markDirty.call(this)}function markAltAzDirty(){gotoAltAzDirty=true;markDirty.call(this)}function clearFieldsDirty(list){list.forEach(n=>{let e=id(n);if(e)e.dataset.dirty='0'})}function clearSiteDirty(){clearFieldsDirty(['lat','lon','offset','year','month','day','hour','minute','second','poll','idlepoll','throttle'])}function clearRateDirty(){clearFieldsDirty(['r1','r2','r3','r4','rateSel'])}function attachDirty(){['lat','lon','offset','year','month','day','hour','minute','second','poll','idlepoll','throttle','r1','r2','r3','r4','rateSel','wifi_ssid','wifi_pass','ap_ssid','ap_pass','ap_ip','lx200_port','stellarium_port','ntp1','ntp2','tzrule','nearRadius','ntp_enable','dec_limit_enable','alt_limit_enable','dec_min','dec_max','alt_min','alt_max'].forEach(n=>{let e=id(n);if(e&&!e.dataset.bound){e.addEventListener('input',markDirty);e.addEventListener('change',markDirty);e.dataset.bound='1'}})}function setTargetRaDec(ra,dec){let r=id('ra_hours'),d=id('dec_deg');if(r)r.value=Number(ra).toFixed(6);if(d)d.value=Number(dec).toFixed(6)}function setTargetAltAz(alt,az){let a=id('alt_deg'),z=id('az_deg');if(a)a.value=Number(alt).toFixed(6);if(z)z.value=Number(az).toFixed(6)}function loadCurrentRaDecTarget(){if(!lastStatus)return;setTargetRaDec(lastStatus.raHours,lastStatus.decDeg);setMsg('gotoMsg','Loaded current RA/Dec into target fields','ok')}function loadCurrentAltAzTarget(){if(!lastStatus)return;setTargetAltAz(lastStatus.altDeg,lastStatus.azDeg);setMsg('altazMsg','Loaded current Alt/Az into target fields','ok')}function fillInputs(j){lastStatus=j;attachDirty();autoUpdatePointingId();setText('curRaHours',j.cacheValid?j.raHours.toFixed(6):'?');setText('curDecDeg',j.cacheValid?j.decDeg.toFixed(6):'?');setText('curAltDeg',j.altAzCacheValid?j.altDeg.toFixed(6):'?');setText('curAzDeg',j.altAzCacheValid?j.azDeg.toFixed(6):'?');let tzBanner=(typeof localTzAbbr==='function'&&j.timeValid)?localTzAbbr():'';setText('topDateTime',j.localYear+'-'+String(j.localMonth).padStart(2,'0')+'-'+String(j.localDay).padStart(2,'0')+' '+String(j.localHour).padStart(2,'0')+':'+String(j.localMinute).padStart(2,'0')+':'+String(j.localSecond).padStart(2,'0')+(tzBanner?' '+tzBanner:''));setText('topLat',Number(j.latitude).toFixed(6));setText('topLon',Number(j.longitude).toFixed(6));setText('topCpuLoad',j.cpuLoad||'CPU Load --%');if(!targetsInitialized){setTargetRaDec(j.raHours,j.decDeg);setTargetAltAz(j.altDeg,j.azDeg);targetsInitialized=true}setVal('lat',j.latitude,6);setVal('lon',j.longitude,6);setVal('offset',j.utcOffsetMinutes);setVal('poll',j.pollIntervalMs);setVal('throttle',j.clientThrottleMs);setVal('r1',j.nudgeRate1,3);setVal('r2',j.nudgeRate2,3);setVal('r3',j.nudgeRate3,3);setVal('r4',j.nudgeRate4,3);setVal('dec_min',j.safeDecMinDeg,2);setVal('dec_max',j.safeDecMaxDeg,2);setChecked('dec_limit_enable',j.safeDecLimitEnabled);setVal('alt_min',j.safeAltMinDeg,2);setVal('alt_max',j.safeAltMaxDeg,2);setChecked('alt_limit_enable',j.safeAltLimitEnabled);setVal('rateSel',j.webSelectedRate);setVal('year',j.localYear);setVal('month',j.localMonth);setVal('day',j.localDay);setVal('hour',j.localHour);setVal('minute',j.localMinute);setVal('second',j.localSecond);setVal('wifi_ssid',j.staSsid);setVal('ap_ssid',j.apSsid);setVal('ap_pass',j.apPass);setVal('ap_ip',j.apIpConfig);setVal('web_port',j.webPort);setVal('alpaca_port',j.alpacaPort);setVal('alpaca_discovery_port',j.alpacaDiscoveryPort);setVal('lx200_port',j.lx200Port);setVal('stellarium_port',j.stellariumPort);setVal('telnet_port',j.telnetPort);setVal('ntp1',j.ntpServer1);setVal('ntp2',j.ntpServer2);setVal('tzrule',j.tzRule);setVal('logLevelSel',j.logLevelName||'info');setChecked('ntp_enable',j.ntpEnabled);setText('ipLocStatus',j.approxIpLocationStatus);setText('ipLocLatLon',j.approxIpLocationValid?(Number(j.approxIpLat).toFixed(6)+', '+Number(j.approxIpLon).toFixed(6)):'none');setText('ipLocText',j.approxIpLocationText||'');if(typeof catRefreshLabels==='function')catRefreshLabels();if(typeof catUpdate==='function')catUpdate();if(typeof identifyPointingNow==='function'){}}"));
   server.sendContent(F("const _fillInputsBase=fillInputs;fillInputs=function(j){_fillInputsBase(j);setVal('idlepoll',j.idlePollIntervalMs);let e=id('idlepoll');if(e&&!e.dataset.bound){e.addEventListener('input',markDirty);e.addEventListener('change',markDirty);e.dataset.bound='1'}};"));
   server.sendContent(F("async function updateNow(){try{let j=await getJson('/status');let sc=id('statusCard');sc.classList.remove('alive','busy','idle','fault');if(j.mountFault){sc.classList.add('fault');setText('healthLine','MOUNT NOT RESPONDING');setText('healthLine2','MOUNT NOT RESPONDING')}else if(j.mountBusy){sc.classList.add('busy');setText('healthLine','MOUNT BUSY / SLEWING');setText('healthLine2','MOUNT BUSY / SLEWING')}else if(j.mountAlive){sc.classList.add('alive');setText('healthLine','MOUNT CONNECTED - '+j.lastResponseAgeMs+' ms');setText('healthLine2','MOUNT CONNECTED - '+j.lastResponseAgeMs+' ms')}else{sc.classList.add('idle');setText('healthLine','MOUNT UNKNOWN');setText('healthLine2','MOUNT UNKNOWN')}id('statusBox').textContent=j.statusText;id('sysBox').textContent=j.systemText;let bs=id('statusBasicBox'),bh=id('sysBasicBox');if(bs)bs.textContent=j.basicStatusText||'Status unavailable';if(bh)bh.textContent=j.basicSystemText||'System health unavailable';let la=id('logAlert');if(la){if(j.mountFault){la.classList.remove('off');la.textContent='MOUNT DISCONNECTED: '+(j.lastMountFault||'not responding')}else{la.classList.add('off');la.textContent=''}}fillInputs(j)}catch(e){}}let logsLive=true;function selectedLogCats(){let a=[];document.querySelectorAll('.logcat').forEach(c=>{if(c.checked)a.push(c.value)});return a.length?a.join(','):'none'}function applyLogSettings(){jsonAction('/setlog?level='+enc(id('logLevelSel').value)+'&cats='+enc(selectedLogCats()),'logsMsg',function(){refreshLogs()},'applyLogSettings')}function toggleLogsLive(){logsLive=!logsLive;let b=id('logsLiveBtn');if(b)b.textContent=logsLive?'Pause Logs':'Start Logs';if(logsLive)refreshLogs()}async function refreshLogs(){if(!logsLive)return;try{let b=id('logBox');b.textContent=await getText('/logs');b.scrollTop=0}catch(e){}}async function initialPageLoad(){applyScale();applyTheme();applyStatusMode();restoreTab();catPopulate();updateNow();refreshLogs();if(false){setTimeout(function(){startupReadAltAz()},900)}setTimeout(updateNow,2500);setTimeout(function(){updateNow();if(typeof catRefreshLabels==='function')catRefreshLabels();if(typeof catUpdate==='function')catUpdate()},4500)}setInterval(updateNow,8000);setInterval(refreshLogs,5000);window.addEventListener('load',initialPageLoad);"));
@@ -1523,7 +2051,7 @@ void sendWebPage() {
   server.sendContent(F("</h2><div class='scaleCtl'><button id='nightModeBtn' class='nightBtn' onclick='toggleNightMode()'>Red</button><button id='themeLightBtn' onclick=\"setBaseTheme('light')\">Light</button><button id='themeDarkBtn' onclick=\"setBaseTheme('dark')\">Dark</button><button onclick=\"location.href='/reboot?return='+encodeURIComponent(location.href)\">Reboot</button><button onclick=\"location.href='/setmode?mode=bt&return='+encodeURIComponent(location.href)\">BT</button><button onclick='scaleUi(-0.1)'>-</button><span id='scalePct'>100%</span><button onclick='scaleUi(0.1)'>+</button></div></div><div class='quick'><span id='healthLine'>Mount Unknown</span><br>Current RA <span id='curRaHours'>?</span> h / Dec <span id='curDecDeg'>?</span> deg<br>Current Alt <span id='curAltDeg'>?</span> deg / Az <span id='curAzDeg'>?</span> deg<br>Time <span id='topDateTime'>?</span><br>Lat <span id='topLat'>?</span> / Lon <span id='topLon'>?</span><br><span id='topCpuLoad'>CPU Load --%</span><br><span id='logAlert' class='logAlert off'></span></div><div id='timeConfidence' class='msg'>Checking time/location confidence...</div><div class='dash'><div class='card tight'><h3>Mount</h3><span id='bMount' class='badge warn'>?</span><div id='dashMount' class='small'>Loading...</div></div><div class='card tight'><h3>Time / Location</h3><span id='bTime' class='badge warn'>?</span><span id='bLoc' class='badge warn'>?</span><div id='dashTime' class='small'>Loading...</div></div><div class='card tight'><h3>Protocols</h3><span id='bAlpaca' class='badge warn'>?</span><span id='bSky' class='badge warn'>?</span><span id='bStel' class='badge warn'>?</span><div id='dashProto' class='small'>Loading...</div></div><div class='card tight'><h3>Ports / Fault</h3><div id='dashPorts' class='small'>Loading...</div><div id='dashFault' class='small'>none</div></div></div><div class='tabs'><button id='btn_control' onclick='showTab(&quot;control&quot;)'>Control</button><button id='btn_status' onclick='showTab(&quot;status&quot;)'>Status</button><button id='btn_setup' onclick='showTab(&quot;setup&quot;)'>Setup</button><button id='btn_logs' onclick='showTab(&quot;logs&quot;)'>Logs</button><button onclick='startHttpsTimeLocation()'>GPS Sync</button></div><div class='grid'>"));
   server.sendContent(F("<div id='tab_control' class='tab active'>"));
   server.sendContent(F("<script>setTimeout(refreshProtocolDash,700);</script>"));
-  server.sendContent(F("<div class='card'><h3>Catalog Goto</h3><div id='catMsg' class='msg'></div><div class='formrow'><label>Search all objects</label><input id='cat_search' oninput='catPopulate()' placeholder='Moon, Jupiter, M31, Rosette, Vega'></div><div class='formrow'><label>Group</label><select id='cat_group'><option value='solar'>Planetary / Solar System</option><option value='messier'>Deep Sky / Messier+</option><option value='galaxy'>Galaxies</option><option value='nebula'>Nebulae</option><option value='planetary_nebula'>Planetary Nebulae</option><option value='globular'>Globular Clusters</option><option value='open'>Open Clusters</option><option value='stars'>Bright Stars</option><option value='bsc'>BSC5 Bright Stars</option></select></div><div class='formrow'><label>Sort</label><select id='cat_sort' onchange='catPopulate()'><option value='brightness' selected>Brightness</option><option value='visibility'>Visibility / altitude</option><option value='name'>Name</option></select></div><div class='formrow'><label>Selected</label><select id='cat_obj' onchange='catUpdate()'></select></div><div class='formrow'><label>Current</label><input id='pointingIdBox' readonly value='not checked yet' style='width:100%;max-width:100%;'></div><div class='formrow'><label>Nearby radius deg</label><input id='nearRadius' value='10' style='width:70px' oninput='lastPointingIdKey=&quot;&quot;;identifyPointingNow()' onchange='lastPointingIdKey=&quot;&quot;;identifyPointingNow()'></div><div class='formrow'><label>Nearby object</label><select id='nearestSelect' onchange='selectNearestCandidate()'><option value='' selected>Select a nearby object</option></select></div><div class='hint'>Nearby shown: <span id='nearCount'>0</span></div><div class='actions'><button onclick='catSlew()'>Slew to Object</button></div></div>"));
+  server.sendContent(F("<div class='card'><h3>Catalog Goto</h3><div id='catMsg' class='msg'></div><div class='formrow'><label>Search all objects</label><input id='cat_search' oninput='catPopulate()' placeholder='Moon, Jupiter, M31, Rosette, Vega'></div><div class='formrow'><label>Group</label><select id='cat_group'><option value='solar'>Planetary / Solar System</option><option value='messier'>Deep Sky / Messier+</option><option value='galaxy'>Galaxies</option><option value='nebula'>Nebulae</option><option value='planetary_nebula'>Planetary Nebulae</option><option value='globular'>Globular Clusters</option><option value='open'>Open Clusters</option><option value='stars'>Bright Stars</option><option value='bsc'>BSC5 Bright Stars</option></select></div><div class='formrow'><label>Sort</label><select id='cat_sort' onchange='catPopulate()'><option value='brightness' selected>Brightness</option><option value='visibility'>Visibility / altitude</option><option value='name'>Name</option></select></div><div class='formrow'><label>Selected</label><select id='cat_obj' onchange='catUpdate()'></select></div><div class='formrow'><label>Current</label><input id='pointingIdBox' readonly value='not checked yet' style='width:100%;max-width:100%;'></div><div class='formrow'><label>Nearby radius deg</label><input id='nearRadius' value='10' style='width:70px' oninput='lastPointingIdKey=&quot;&quot;;identifyPointingNow()' onchange='lastPointingIdKey=&quot;&quot;;identifyPointingNow()'></div><div class='formrow'><label>Nearby object</label><select id='nearestSelect' onchange='selectNearestCandidate()'><option value='' selected>Select a nearby object</option></select></div><div class='hint'>Nearby shown: <span id='nearCount'>0</span></div><div class='actions'><button onclick='catSlew()'>GOTO Object</button></div></div>"));
   server.sendContent(F("<script>function catGroupSelected(){let s=id('cat_search');if(s&&s.value)s.value='';let g=id('cat_group');if(g&&g.value==='bsc'&&!catBSCLoaded)loadBSC5().then(()=>catPopulate());catPopulate()}setTimeout(function(){let g=id('cat_group');if(g&&!g.dataset.bound){g.addEventListener('change',catGroupSelected);g.dataset.bound='1'}if(typeof catPopulate==='function')catPopulate();},250);</script>"));
   server.sendContent(F("<style>#cat_obj option.belowHorizon,#nearestSelect option.belowHorizon{color:#8a8a8a;background:#1a1a1a}.themeLight #cat_obj option.belowHorizon,.themeLight #nearestSelect option.belowHorizon{color:#777;background:#e7e9ee}.themeNight #cat_obj option.belowHorizon,.themeNight #nearestSelect option.belowHorizon{color:#8c3030;background:#120000}</style><script>function catIsBelowHorizon(c){let aa=c?catAltAzFromRaDec(c.ra,c.dec):null;return !!(aa&&isFinite(aa.alt)&&aa.alt<0)}function catDecoratedOptionText(x){return catOptionText(x)}function catPopulate(){setText('bscCount',String(catBscCount()));let o=id('cat_obj');if(!o)return;let arr=catArray(),old=o.value;o.innerHTML='';arr.forEach(x=>{let op=document.createElement('option'),c=x.src==='solar'?simpleSolar(x.id):x,below=catIsBelowHorizon(c);op.value=(x.src||'dso')+':'+x.id;op.textContent=catDecoratedOptionText(x);if(below){op.className='belowHorizon';op.dataset.below='1';op.style.color='#777';op.style.backgroundColor='#222'}o.appendChild(op)});setText('catShown',String(arr.length));setText('catTotal',String(window.catTotalBeforeLimit||arr.length));if(old){for(let i=0;i<o.options.length;i++){if(o.options[i].value===old){o.selectedIndex=i;break}}}if(o.selectedIndex<0&&o.options.length>0)o.selectedIndex=0;catUpdate()}function catRefreshLabels(){let o=id('cat_obj');if(!o)return;let arr=catArray(),m={};arr.forEach(x=>{m[(x.src||'dso')+':'+x.id]=catDecoratedOptionText(x)});for(let i=0;i<o.options.length;i++){let v=o.options[i].value;if(m[v])o.options[i].textContent=m[v]}}function catUpdate(){let c=catSelected();if(!c){catSetInfo('RA ? / Dec ?<br>Sky Alt ? / Az ?<br>Mount Alt ? / Az ?');return}let aa=catAltAzFromRaDec(c.ra,c.dec),below=catIsBelowHorizon(c);let coord=(below?'Below horizon<br>':'')+'RA '+hms(c.ra)+' h / Dec '+dms(c.dec)+' deg<br>Sky Alt '+(aa?Number(aa.alt).toFixed(2):'?')+' deg / Az '+(aa?Number(aa.az).toFixed(2):'?')+' deg';coord+='<br>Mount Alt '+(lastStatus&&lastStatus.altAzCacheValid?Number(lastStatus.altDeg).toFixed(2):'?')+' deg / Az '+(lastStatus&&lastStatus.altAzCacheValid?Number(lastStatus.azDeg).toFixed(2):'?')+' deg';if(c.approx)coord+=' APPROX ephemeris';catSetInfo(coord)}</script>"));
   server.sendContent(F("<div class='card'><h3>Manual Nudge</h3><div id='mainMsg' class='msg'></div><div class='formrow'><label>Rate</label><select id='rateSel' onchange='setRate()'><option value='1'>Rate 1</option><option value='2'>Rate 2</option><option value='3'>Rate 3</option><option value='4'>Rate 4</option></select></div><div class='pad'><div><button onclick=\"nudge('n')\">Up</button></div><div><button onclick=\"nudge('w')\">Left</button><button onclick=\"nudge('e')\">Right</button></div><div><button onclick=\"nudge('s')\">Down</button></div></div></div>"));
@@ -1538,7 +2066,8 @@ void sendWebPage() {
   server.sendContent(F("</div>"));
 
   server.sendContent(F("<div id='tab_setup' class='tab'>"));
-  server.sendContent(F("<div class='card'><h3>Site / Time / Polling</h3><div id='siteMsg' class='msg'></div><div class='formrow'><label>Latitude</label><input id='lat'></div><div class='formrow'><label>Longitude east-positive</label><input id='lon'></div><div class='formrow'><label>UTC offset minutes</label><input id='offset'></div><div class='formrow'><label>Date</label><div><input id='year' style='width:78px'> - <input id='month' style='width:58px'> - <input id='day' style='width:58px'></div></div><div class='formrow'><label>Time</label><div><input id='hour' style='width:58px'> : <input id='minute' style='width:58px'> : <input id='second' style='width:58px'></div></div><div class='formrow'><label>Active poll interval ms</label><input id='poll'></div><div class='formrow'><label>Idle poll interval ms</label><input id='idlepoll'></div><div class='formrow'><label>Client throttle ms</label><input id='throttle'></div><div class='actions'><button onclick='saveManualSiteTime()'>Save Site / Time / Polling</button><button onclick='startHttpsTimeLocation()'>GPS Sync</button><button onclick='clearSavedSite()'>Clear Saved Last Location</button></div><div class='hint'>Active polling starts after SkySafari, Stellarium, Alpaca, or the status page requests position. Idle polling is used otherwise.</div></div>"));
+  server.sendContent(F("<div class='card'><h3>Site / Time / Mount Timing</h3><div id='siteMsg' class='msg'></div><div class='formrow'><label>Latitude</label><input id='lat'></div><div class='formrow'><label>Longitude east-positive</label><input id='lon'></div><div class='formrow'><label>UTC offset minutes</label><input id='offset'></div><div class='formrow'><label>Date</label><div><input id='year' style='width:78px'> - <input id='month' style='width:58px'> - <input id='day' style='width:58px'></div></div><div class='formrow'><label>Time</label><div><input id='hour' style='width:58px'> : <input id='minute' style='width:58px'> : <input id='second' style='width:58px'></div></div><div class='formrow'><label>Command delay after transaction ms</label><input id='poll'></div><div class='formrow'><label>Poll timeout ms (0 = unlimited)</label><input id='poll_timeout' min='0' max='600000'></div><div class='formrow'><label>GOTO timeout ms</label><input id='goto_timeout' min='1000' max='600000'></div><div class='formrow'><label>Client throttle ms</label><input id='throttle'></div><div class='actions'><button onclick='saveManualSiteTime()'>Save Site / Time / Mount Timing</button><button onclick='startHttpsTimeLocation()'>GPS Sync</button><button onclick='clearSavedSite()'>Clear Saved Last Location</button></div><div class='hint'>Command delay is the gap between serialized transactions. Poll timeout covers the complete handshake and response; 0 waits indefinitely. GOTO timeout covers mount completion.</div></div>"));
+  server.sendContent(F("<div class='card'><h3>Mount Position Cache</h3><div id='mountCacheMsg' class='msg'></div><p class='small'>After manually aligning the mount, clear the old position baseline so the next valid mount response becomes the new baseline.</p><div class='actions'><button onclick=\"jsonAction('/mount_rebaseline','mountCacheMsg',function(){updateNow()},'mountRebaseline')\">Re-baseline Mount Position</button></div></div>"));
   server.sendContent(F("<div class='card'><h3>Time / NTP</h3><div id='ntpMsg' class='msg'></div><div class='formrow'><label>Enable NTP</label><label style='font-weight:normal'><input type='checkbox' id='ntp_enable'></label></div><div class='formrow'><label>NTP server 1</label><input id='ntp1' value='pool.ntp.org'></div><div class='formrow'><label>NTP server 2</label><input id='ntp2' value='time.nist.gov'></div><div class='formrow'><label>TZ / DST rule</label><input id='tzrule' value='MST7MDT,M3.2.0/2,M11.1.0/2'></div><div class='actions'><button onclick='saveNtp()'>Save NTP Settings</button><button onclick='syncNtp()'>Sync NTP Now</button></div><div class='hint'>Uses STA WiFi or phone hotspot internet. Default TZ is US Mountain with DST.</div></div>"));
   server.sendContent(F("<div class='card'><h3>Approx Internet Location</h3><div id='ipLocMsg' class='msg'></div><p class='small'>Uses public IP geolocation. City-level only; verify before precision alignment.</p>Status: <span id='ipLocStatus'>Not fetched</span><br>Lat/Lon: <span id='ipLocLatLon'>none</span><br><span id='ipLocText' class='small'></span><br><button onclick='fetchIpLoc()'>Get Approx Location</button><button onclick='useIpLoc()'>Use This Location</button></div>"));
   server.sendContent(F("<div class='card'><h3>STA WiFi Setup</h3><div id='wifiMsg' class='msg'></div><div class='formrow'><label>STA SSID</label><input id='wifi_ssid'></div><div class='formrow'><label>STA Password</label><input id='wifi_pass' type='text' value='"));
@@ -1554,7 +2083,33 @@ void sendWebPage() {
   server.sendContent(F("<div class='card logs'><h3>Logs</h3><p class='hint'>Log level: 0 none, 1 error, 2 warn, 3 info, 4 debug, 5 trace. Systems select which firmware areas are shown. The serial monitor mirrors the same timestamped, filtered log lines.</p><div id='logsMsg' class='msg'></div>Log Level<br><select id='logLevelSel' onchange='applyLogSettings()'><option value='error'>error</option><option value='warn' selected>warn</option><option value='info'>info</option><option value='debug'>debug</option><option value='trace'>trace</option><option value='none'>none</option></select><div class='loggrid'><label><input class='logcat' type='checkbox' value='mount' checked onchange='applyLogSettings()'><span>mount</span></label><label><input class='logcat' type='checkbox' value='skysafari' checked onchange='applyLogSettings()'><span>SkySafari</span></label><label><input class='logcat' type='checkbox' value='bluetooth' checked onchange='applyLogSettings()'><span>Bluetooth</span></label><label><input class='logcat' type='checkbox' value='alpaca' checked onchange='applyLogSettings()'><span>Alpaca</span></label><label><input class='logcat' type='checkbox' value='stellarium' checked onchange='applyLogSettings()'><span>Stellarium</span></label><label><input class='logcat' type='checkbox' value='web' checked onchange='applyLogSettings()'><span>web</span></label><label><input class='logcat' type='checkbox' value='wifi' checked onchange='applyLogSettings()'><span>WiFi</span></label><label><input class='logcat' type='checkbox' value='timeloc' checked onchange='applyLogSettings()'><span>time/location</span></label><label><input class='logcat' type='checkbox' value='settings' checked onchange='applyLogSettings()'><span>settings</span></label><label><input class='logcat' type='checkbox' value='system' checked onchange='applyLogSettings()'><span>system</span></label></div><div class='row'><button id='logsLiveBtn' onclick='toggleLogsLive()'>Pause Logs</button><button onclick='clearLogs();refreshLogs()'>Clear Logs</button></div><p class='small'>Newest entries appear at the top. Pause stops updating the window, not internal logging.</p><pre id='logBox'>Waiting for logs...</pre></div>"));
   server.sendContent(F("</div>"));
 
-  server.sendContent(F("</div></body></html>"));
+  server.sendContent(F("<script>function refreshAlignmentUi(){getJson('/alignment_status').then(function(j){var b=id('bannerAlignment');if(b)b.textContent=(j.enabled?'on':'off')+' / '+j.points+' point'+(j.points==1?'':'s')+' / Alt '+Number(j.meanAltErrorDeg).toFixed(2)+' deg / Az '+Number(j.meanAzErrorDeg).toFixed(2)+' deg';var s=id('alignmentStatus');if(s)s.textContent=j.status||'Unavailable';var e=id('alignmentEnabled');if(e)e.checked=!!j.enabled;var p=id('alignmentPoints');if(p)p.textContent=j.points;var r=id('alignmentResidual');if(r)r.textContent=Number(j.lastResidualDeg).toFixed(3)+' deg'}).catch(function(){})}function alignmentAction(u){jsonAction(u,'alignmentMsg',function(){refreshAlignmentUi()},'alignmentAction')}</script>"));
+  server.sendContent(F("<script>(function(){function syncButtons(j){var ready=!!j.syncReady;['syncRaDecBtn','syncAltAzBtn'].forEach(function(n){var b=id(n);if(b)b.disabled=!ready});var s=id('alignmentPointSelect'),rm=id('alignmentRemoveBtn'),a=Array.isArray(j.pointsData)?j.pointsData:[];if(!s)return;s.innerHTML='';a.forEach(function(p,i){var o=document.createElement('option');o.value=i;o.textContent=(i+1)+': '+(p.name||'GOTO target');o.title='RA '+(Number(p.raDeg)/15).toFixed(6)+' h / Dec '+Number(p.decDeg).toFixed(6)+' deg; Alt error '+Number(p.altErrorDeg).toFixed(3)+' deg; Az error '+Number(p.azErrorDeg).toFixed(3)+' deg';s.appendChild(o)});if(!a.length){var o=document.createElement('option');o.value='';o.textContent='No alignment points';s.appendChild(o)}if(rm)rm.disabled=!a.length}window.refreshAlignmentUi=function(){getJson('/alignment_status').then(function(j){var b=id('bannerAlignment');if(b)b.textContent=(j.pendingGoto?(j.syncReady?'Sync ready':'GOTO verification pending'):'idle')+' / '+j.points+' point'+(j.points==1?'':'s')+' / Alt '+Number(j.meanAltErrorDeg).toFixed(2)+' deg / Az '+Number(j.meanAzErrorDeg).toFixed(2)+' deg';var s=id('alignmentStatus');if(s)s.textContent=j.status||'Unavailable';var e=id('alignmentEnabled');if(e)e.checked=!!j.enabled;var p=id('alignmentPoints');if(p)p.textContent=j.points;var r=id('alignmentResidual');if(r)r.textContent=Number(j.lastResidualDeg).toFixed(3)+' deg';syncButtons(j)}).catch(function(){})};window.syncControlRaDec=function(){jsonAction('/alignment_action?action=sync','gotoMsg',function(){refreshAlignmentUi()},'controlSyncRaDec')};window.syncControlAltAz=function(){jsonAction('/alignment_action?action=sync','altazMsg',function(){refreshAlignmentUi()},'controlSyncAltAz')};window.recordAlignment=function(){syncControlRaDec()};window.addEventListener('load',function(){var tab=id('tab_alignment');if(tab&&!id('alignmentPointSelect')){var c=tab.querySelector('.card');if(c)c.insertAdjacentHTML('beforeend',\"<div class='formrow'><label>Accepted points</label><select id='alignmentPointSelect'></select></div><div class='actions'><button id='alignmentRemoveBtn' onclick=\\\"alignmentAction('/alignment_action?action=remove&index='+enc(id('alignmentPointSelect').value))\\\">Remove</button></div>\")}refreshAlignmentUi()});})();</script>"));
+  server.sendContent(F("<script>window.catSlew=function(){var c=catSelected();if(!c){setMsg('catMsg','No catalog object selected','bad');return}if(!confirmAboveHorizonRaDec(c.ra,c.dec,'catMsg'))return;jsonAction('/webgoto_radec?ra_hours='+enc(Number(c.ra).toFixed(6))+'&dec_deg='+enc(Number(c.dec).toFixed(6))+'&object='+enc(c.n||c.id),'catMsg',function(){setTimeout(updateNow,1200)},'catalogSlew')};</script>"));
+  // The multipoint model is driven through protocol Sync operations. Remove the
+  // legacy first-stage alignment page and controls from the rendered Web UI.
+  server.sendContent(F("<script>window.addEventListener('load',function(){var t=id('tab_alignment'),b=id('btn_alignment');if(t)t.remove();if(b)b.remove();var r=document.querySelector(\"button[onclick='readRaDec()']\"),a=document.querySelector(\"button[onclick='readAltAz()']\");if(r&&!id('syncRaDecBtn')){var x=document.createElement('button');x.id='syncRaDecBtn';x.disabled=true;x.textContent='Sync';x.onclick=syncControlRaDec;r.parentNode.insertBefore(x,r)}if(a&&!id('syncAltAzBtn')){var y=document.createElement('button');y.id='syncAltAzBtn';y.disabled=true;y.textContent='Sync';y.onclick=syncControlAltAz;a.parentNode.insertBefore(y,a)}var setup=id('tab_setup');if(setup&&!id('multipointAlignmentCard')){var c=document.createElement('div');c.id='multipointAlignmentCard';c.className='card';c.innerHTML=\"<h3>Multipoint Alignment</h3><div id='alignmentSetupMsg' class='msg'></div><p class='small'>After a verified GOTO, center the star and press Sync. Add at least three well-separated points; additional points improve local pointing correction.</p><p>Model: <span id='alignmentSetupStatus'>Loading...</span></p><div class='actions'><button onclick=\"alignmentAction('/alignment_action?action=clear')\">Clear Alignment Points</button></div>\";setup.appendChild(c)}if(typeof refreshAlignmentUi==='function')refreshAlignmentUi()});</script>"));
+  server.sendContent(F("<script>window.addEventListener('load',function(){var cat=document.querySelector(\"button[onclick='catSlew()']\");if(cat&&!id('syncCatalogBtn')){var x=document.createElement('button');x.id='syncCatalogBtn';x.disabled=true;x.textContent='Sync';x.onclick=function(){jsonAction('/alignment_action?action=sync','catMsg',function(){refreshAlignmentUi()},'catalogSync')};cat.parentNode.insertBefore(x,cat.nextSibling)}function updateCatalogSync(){getJson('/alignment_status').then(function(j){var e=id('syncCatalogBtn');if(e)e.disabled=!j.syncReady}).catch(function(){})}updateCatalogSync();setInterval(updateCatalogSync,8000)});</script>"));
+  server.sendContent(F("<script>window.addEventListener('load',function(){getJson('/alignment_status').then(function(j){var e=id('alignmentSetupStatus');if(e)e.textContent=j.status||'Unavailable'}).catch(function(){})});</script>"));
+  server.sendContent(F("<script>window.addEventListener('load',function(){var setup=id('tab_setup');if(setup&&!id('helpCard')){var c=document.createElement('div');c.id='helpCard';c.className='card';c.innerHTML=\"<h3>Command Help</h3><details><summary>Show serial and Telnet commands</summary><pre style='min-height:0'>help or ?\nhelp mount\nhelp mode\nhelp wifi\nhelp status\nhelp &lt;command&gt;\n\nstatus / health / tasks\nget / getaltaz\nrawmount E|Z [timeout_ms]\nrawcycle [minutes] [reads_per_goto]\nrates / drain\ncommand_delay [ms]\ncommand_stream on|off\nnudge az+ | az- | alt+ | alt-\n\nmodewifi\nmodebt\nmodebt_telnet\nweb status|on|off|toggle\nwifi status|on|off|toggle\nreboot</pre></details><p class='small'>The same commands are available on the USB serial console and Telnet port 23.</p></div>\";setup.appendChild(c)}});</script>"));
+  server.sendContent(F("<script>(function(){function alignmentState(j){var n=Number(j.points)||0;if(j.pendingGoto)return j.syncReady?'Sync ready':'Waiting for verified GOTO';if(!n)return 'Not aligned';return j.ready?'Aligned':'Calibrating'}function esc(v){var e=document.createElement('span');e.textContent=String(v==null?'':v);return e.innerHTML}function renderAlignmentPoints(j){var a=id('alignmentPointSelect'),l=id('alignmentPointList'),r=id('alignmentRemoveBtn'),p=Array.isArray(j.pointsData)?j.pointsData:[];if(a){a.innerHTML='';p.forEach(function(x,i){var o=document.createElement('option');o.value=i;o.textContent=(i+1)+': '+(x.name||'GOTO target')+' (RA '+(Number(x.raDeg)/15).toFixed(2)+'h, Dec '+Number(x.decDeg).toFixed(2)+' deg)';a.appendChild(o)});if(!p.length){var o=document.createElement('option');o.value='';o.textContent='No points recorded';a.appendChild(o)}}if(r)r.disabled=!p.length;if(l)l.innerHTML=p.length?p.map(function(x,i){return '<div><b>'+(i+1)+'. '+esc(x.name||'GOTO target')+'</b> &mdash; RA '+(Number(x.raDeg)/15).toFixed(4)+' h, Dec '+Number(x.decDeg).toFixed(3)+' deg</div>'}).join(''):'No alignment points recorded.'}window.refreshAlignmentUi=function(){getJson('/alignment_status').then(function(j){var n=Number(j.points)||0,state=alignmentState(j),b=id('bannerAlignment'),s=id('alignmentSetupStatus'),p=id('alignmentPoints'),r=id('alignmentResidual'),c=id('alignmentCorrectionStatus');if(b)b.textContent=state+' / '+n+' point'+(n==1?'':'s')+(j.ready?' / model active':n<3?' / '+(3-n)+' more needed':'');if(s)s.textContent=j.status||'Unavailable';if(p)p.textContent=n;if(r)r.textContent=Number(j.lastResidualDeg).toFixed(3)+' deg';if(c)c.textContent=j.enabled?'enabled':'disabled';['syncRaDecBtn','syncAltAzBtn','syncCatalogBtn'].forEach(function(k){var x=id(k);if(x){x.disabled=!j.syncReady;if(k!=='syncCatalogBtn')x.textContent='Add point'}});renderAlignmentPoints(j)}).catch(function(){})};window.alignmentAction=function(u){jsonAction(u,'alignmentMsg',function(){refreshAlignmentUi()},'alignmentAction')};window.addEventListener('load',function(){var old=id('multipointAlignmentCard');if(old)old.remove();var setup=id('tab_setup');if(!setup)return;var c=document.createElement('div');c.id='multipointAlignmentCard';c.className='card';c.innerHTML=`<h3>Multipoint Alignment</h3><div id='alignmentMsg' class='msg'></div><p class='small'>Alignment is session-only. To add a point, issue a GOTO, center the star, then press <b>Add point</b> beside the verified current position. The button is enabled only after a fresh GOTO verification.</p><p><b>State:</b> <span id='alignmentSetupStatus'>Loading...</span></p><p>Points: <span id='alignmentPoints'>0</span> &middot; Last residual: <span id='alignmentResidual'>0.000 deg</span> &middot; Correction: <span id='alignmentCorrectionStatus'>unknown</span></p><div class='formrow'><label>Apply correction</label><label style='font-weight:normal'><input id='alignmentEnabled' type='checkbox'></label></div><div class='formrow'><label>Selected point</label><select id='alignmentPointSelect'></select></div><div id='alignmentPointList' class='small'></div><div class='actions'><button id='alignmentRemoveBtn'>Remove selected</button><button id='alignmentClearBtn'>Clear all points</button><button id='alignmentRefreshBtn'>Refresh</button></div><div class='hint'>Three well-separated points make the frame model active. Additional points can improve local correction. The model does not change NexStar command framing or mount polling.</div>`;setup.appendChild(c);id('alignmentEnabled').onchange=function(){alignmentAction('/alignment_action?action=enable&enabled='+(this.checked?'1':'0'))};id('alignmentRemoveBtn').onclick=function(){alignmentAction('/alignment_action?action=remove&index='+enc(id('alignmentPointSelect').value))};id('alignmentClearBtn').onclick=function(){alignmentAction('/alignment_action?action=clear')};id('alignmentRefreshBtn').onclick=refreshAlignmentUi;refreshAlignmentUi()});})();</script>"));
+  // Keep the legacy setup script callable by older cached pages, but remove
+  // its obsolete idle-poll argument from the active save operation.
+  server.sendContent(F("<script>saveManualSiteTime=function(){jsonAction('/set_manual_site_time?lat='+enc(id('lat').value)+'&lon='+enc(id('lon').value)+'&offset='+enc(id('offset').value)+'&year='+enc(id('year').value)+'&month='+enc(id('month').value)+'&day='+enc(id('day').value)+'&hour='+enc(id('hour').value)+'&minute='+enc(id('minute').value)+'&second='+enc(id('second').value)+'&poll='+enc(id('poll').value)+'&poll_timeout='+enc(id('poll_timeout').value)+'&goto_timeout='+enc(id('goto_timeout').value)+'&throttle='+enc(id('throttle').value),'siteMsg',null,'saveManualSiteTime')};var _dashUpdate=updateProtocolDash;updateProtocolDash=function(j){_dashUpdate(j);setText('dashMount','command delay '+(j.commandDelayMs||0)+' ms / stream '+(j.commandStreamEnabled?'on':'off')+'\\nmount poll timeout '+(j.pollTimeoutMs===0?'unlimited':(j.pollTimeoutMs||0)+' ms')+' / GOTO '+(j.gotoTimeoutMs||0)+' ms\\nmount uptime '+(j.mountUptime||'0:00')+' h:mm\\ncommand age '+j.mountCurrentRaDecAgeMs+' ms')}</script>"));
+  server.sendContent(F("<script>const _timingFillInputsBase=fillInputs;fillInputs=function(j){_timingFillInputsBase(j);setVal('poll_timeout',j.pollTimeoutMs);setVal('goto_timeout',j.gotoTimeoutMs);['poll_timeout','goto_timeout'].forEach(n=>{let e=id(n);if(e&&!e.dataset.bound){e.addEventListener('input',markDirty);e.addEventListener('change',markDirty);e.dataset.bound='1'}})};const _clearSiteDirtyBase=clearSiteDirty;clearSiteDirty=function(){_clearSiteDirtyBase();clearFieldsDirty(['poll_timeout','goto_timeout'])};</script>"));
+  server.sendContent(F("<script>(function(){function addTelnetSetting(){var setup=id('tab_setup');if(!setup||id('telnetEnabledCard'))return;var c=document.createElement('div');c.id='telnetEnabledCard';c.className='card';c.innerHTML=\"<h3>Telnet Console</h3><div id='telnetMsg' class='msg'></div><div class='formrow'><label>Enable Telnet on startup</label><label style='font-weight:normal'><input type='checkbox' id='telnet_enabled'></label></div><div class='actions'><button onclick='saveTelnetSetting()'>Save Telnet Setting</button></div><div class='hint'>Telnet is off by default. Changes are saved and applied after the device restarts; the Web UI remains available.</div>\";setup.appendChild(c);getJson('/status').then(function(j){var e=id('telnet_enabled');if(e)e.checked=!!j.telnetEnabled}).catch(function(){})}window.saveTelnetSetting=function(){jsonAction('/set_telnet?enabled='+(id('telnet_enabled').checked?'1':'0')+'&return='+enc(location.href),'telnetMsg',null,'saveTelnet')};window.addEventListener('load',addTelnetSetting)})();</script>"));
+  server.sendContent(F("<script>window.addEventListener('load',function(){var p=document.querySelector('#helpCard pre');if(p){p.textContent=p.textContent.replace('rawmount E|Z [timeout_ms]','rawmount E|Z (configured poll_timeout)').replace('command_delay [ms]','command_delay [ms]\\npoll_timeout [ms]\\ngoto_timeout [ms]')}});</script>"));
+  server.sendContent(F("<script>window.addEventListener('load',function(){var b=document.createElement('button');b.id='helpBtn';b.title='Help';b.textContent='?';b.onclick=function(){location.href='/help'};var s=document.querySelector('.scaleCtl');if(s)s.insertBefore(b,s.firstChild)});</script>"));
+  // Keep web actions from remaining at "Working..." forever when WiFi drops
+  // or an async HTTP response is interrupted. The mount request itself stays
+  // serialized; this only bounds the browser-side wait and always releases
+  // the UI busy state.
+  server.sendContent(F("<script>(function(){var requestBusy=false;window.jsonAction=async function(url,msg,onOk,jsName){if(requestBusy)return;requestBusy=true;var e=id(msg);if(e){e.textContent='Working...';e.className='msg'}var ctl=typeof AbortController==='function'?new AbortController():null;var timer=setTimeout(function(){if(ctl)ctl.abort()},12000);try{var full=url+(url.includes('?')?'&':'?')+'ajax=1';if(jsName)full+='&js='+enc(jsName);var opt={cache:'no-store'};if(ctl)opt.signal=ctl.signal;var r=await fetch(cb(full),opt);var t=await r.text(),j;try{j=JSON.parse(t)}catch(x){j={ok:r.ok,message:t||'Invalid response'}}if(j.ok&&onOk)onOk();if(e){e.textContent=j.message||'OK';e.className='msg '+(j.ok?'ok':'bad')}if(j.ok&&j.redirectUrl){var d=Number(j.redirectDelayMs||1200);setTimeout(function(){window.location.href=j.redirectUrl},d)}}catch(x){if(e){e.textContent=x&&x.name==='AbortError'?'Request timed out; mount may still be processing':'Request failed';e.className='msg bad'}}finally{clearTimeout(timer);requestBusy=false;setTimeout(updateNow,500)}}})();</script>"));
+  // Serialize the routine browser requests. This wrapper is installed after
+  // all page functions are defined but before the load event can fire.
+  server.sendContent(F("<script>let routinePollInFlight=false;const _baseGetJson=getJson,_baseGetText=getText;getJson=async function(u){let routine=u==='/status'||u.startsWith('/status?');if(routine&&routinePollInFlight)return{ok:false,skipped:true};if(routine)routinePollInFlight=true;try{if(u==='/status')u='/status?compact=1';return await _baseGetJson(u)}finally{if(routine)routinePollInFlight=false}};getText=async function(u){let routine=u==='/logs';if(routine&&routinePollInFlight)return'';if(routine)routinePollInFlight=true;try{return await _baseGetText(u)}finally{if(routine)routinePollInFlight=false}};</script>"));
+  server.sendContent(F("<script>(function(){var oldGetJson=window.getJson,statusPromise=null,statusTimer=0,statusBusy=false;window.getJson=async function(u){var routine=u==='/status'||u.indexOf('/status?')===0||u==='/api/summary';if(!routine)return oldGetJson(u);if(u.indexOf('detail=advanced')>=0)return oldGetJson(u);if(statusPromise)return statusPromise;statusPromise=oldGetJson('/api/summary');try{return await statusPromise}finally{statusPromise=null}};window.getText=async function(u){if(u==='/logs'&&document.hidden)return'';return _baseGetText(u)};window.__nxIntervals.forEach(function(x){if(x.ms===8000&&(x.fn===window.updateNow||x.fn===window.refreshProtocolDash||String(x.fn).indexOf('updateCatalogSync')>=0))window.clearInterval(x.id)});function schedule(ms){window.clearTimeout(statusTimer);statusTimer=window.setTimeout(poll,ms)}async function poll(){if(document.hidden){schedule(1000);return}if(statusBusy){schedule(1000);return}statusBusy=true;try{await Promise.all([window.updateNow(),window.refreshProtocolDash()])}catch(e){}finally{statusBusy=false;schedule(2500)}}document.addEventListener('visibilitychange',function(){if(document.hidden){window.clearTimeout(statusTimer)}else{schedule(0)}});window.addEventListener('focus',function(){if(!document.hidden)schedule(0)});schedule(0)})();</script>"));
+  server.sendContent(F("<script>(function(){function f(v,n){return Number(v).toFixed(n)}function render(j){var e=document.getElementById('gotoCorrection');if(!e||!j.gotoTargetValid){if(e)e.style.display='none';return}e.style.display='block';var state=j.softAlignmentSyncReady?'verified':(j.mountBusy?'active/pending':'last completed');if(j.gotoTargetIsAltAz)e.innerHTML='<b>Last GOTO target</b> &mdash; '+state+'<br>Requested Alt/Az: '+f(j.gotoRequestedAltDeg,4)+' / '+f(j.gotoRequestedAzDeg,4)+' deg<br>Corrected Alt/Az: '+f(j.gotoCorrectedAltDeg,4)+' / '+f(j.gotoCorrectedAzDeg,4)+' deg';else e.innerHTML='<b>Last GOTO target</b> &mdash; '+state+'<br>Requested RA/Dec: '+f(Number(j.gotoRequestedRaDeg)/15,6)+' h / '+f(j.gotoRequestedDecDeg,6)+' deg<br>Corrected RA/Dec: '+f(Number(j.gotoCorrectedRaDeg)/15,6)+' h / '+f(j.gotoCorrectedDecDeg,6)+' deg'}function install(){var q=document.querySelector('.quick');if(q&&!document.getElementById('gotoCorrection')){var e=document.createElement('div');e.id='gotoCorrection';e.className='small';e.style.marginTop='6px';e.style.display='none';q.appendChild(e)}var a=document.getElementById('multipointAlignmentCard');if(a&&!document.getElementById('alignmentGotoCorrection')){var e=document.createElement('div');e.id='alignmentGotoCorrection';e.className='small';e.style.marginTop='8px';a.appendChild(e)}}var old=window.updateProtocolDash;window.updateProtocolDash=function(j){if(old)old(j);install();render(j);var a=document.getElementById('alignmentGotoCorrection'),e=document.getElementById('gotoCorrection');if(a&&e)a.innerHTML=e.innerHTML};window.addEventListener('DOMContentLoaded',install)})();</script></div></body></html>"));
 #if defined(ESP32)
   // ESP32 WebServer needs the final zero-length chunk when CONTENT_LENGTH_UNKNOWN is used.
   server.sendContent("");
@@ -1563,9 +2118,47 @@ void sendWebPage() {
   server.sendContent("");
 }
 
+void sendStaticWebPage() {
+  // The full UI is precompressed and stored in flash.  On ESP32, send the
+  // mapped flash asset as one length-aware response.  The previous sequence
+  // of chunked writes could leave an HTTP task sending after a client had
+  // already gone away, starving the second listener and fragmenting heap.
+  server.sendHeader("Cache-Control", "no-cache");
+  server.sendHeader("Content-Encoding", "gzip");
+  server.sendHeader("Connection", "close");
+#if defined(ESP32)
+  // Keep each socket write bounded.  A single 29.6 KB httpd_resp_send can
+  // stall on an STA route while the TCP window drains, leaving the UI
+  // request half-sent and tying up the async worker.  Chunking from mapped
+  // flash avoids a second full-size heap allocation.
+  server.send(200, "text/html", "");
+  const size_t chunkSize = 1024;
+  for (size_t offset = 0; offset < WEB_UI_GZIP_SIZE; offset += chunkSize) {
+    const size_t count = min(chunkSize, WEB_UI_GZIP_SIZE - offset);
+    server.sendContent_P(reinterpret_cast<const char *>(WEB_UI_GZIP + offset), count);
+    delay(1);
+    yield();
+  }
+  server.sendContent("");
+#else
+  // ESP8266 retains the paced chunked path for its legacy WebServer API.
+  server.setContentLength(WEB_UI_GZIP_SIZE);
+  server.send(200, "text/html", "");
+  const size_t chunkSize = 2048;
+  for (size_t offset = 0; offset < WEB_UI_GZIP_SIZE; offset += chunkSize) {
+    const size_t count = min(chunkSize, WEB_UI_GZIP_SIZE - offset);
+    server.sendContent_P(reinterpret_cast<const char *>(WEB_UI_GZIP + offset), count);
+    yield();
+  }
+  server.sendContent("");
+#endif
+}
+
 void handleLogsPage() {
   logHttpRequest("LOGS");
-  String logs = getLogText();
+  // The browser polls this route. Bound the response so an old/stress-filled
+  // log buffer cannot create a large allocation in the HTTP task.
+  String logs = getLogText(4096);
   if (logs.length() == 0) logs = "No logs yet, or current log level/subsystem settings are filtering them before storage.\n";
   sendPlain(logs);
 }
@@ -1615,11 +2208,17 @@ void handleBtStatusPage() {
   json += "\"locationSource\":\"" + jsonEscape(currentLocationSource) + "\",";
   json += "\"latitude\":" + String(siteLatitudeDeg, 6) + ",";
   json += "\"longitude\":" + String(siteLongitudeDeg, 6) + ",";
-  json += "\"mountBusy\":" + String(mountBusy ? "true" : "false") + ",";
+  json += "\"mountBusy\":" + String(queuedGotoOrSlewActive() ? "true" : "false") + ",";
   json += "\"mountCommFault\":" + String(mountCommFault ? "true" : "false") + ",";
   json += "\"mountUptime\":\"" + jsonEscape(formatMountUptime()) + "\",";
   json += "\"pollIntervalMs\":" + String(pollIntervalMs) + ",";
-  json += "\"idlePollIntervalMs\":" + String(idlePollIntervalMs) + ",";
+  json += "\"commandDelayMs\":" + String(pollIntervalMs) + ",";
+  json += "\"pollTimeoutMs\":" + String(pollTimeoutMs) + ",";
+  json += "\"gotoTimeoutMs\":" + String(gotoTimeoutMs) + ",";
+  json += "\"commandStreamEnabled\":" + String(commandStreamEnabled ? "true" : "false") + ",";
+  json += "\"telnetEnabled\":" + String(telnetEnabled ? "true" : "false") + ",";
+  json += "\"gotoUnexpectedByteTotal\":" + String(gotoUnexpectedByteTotal) + ",";
+  json += "\"gotoUnexpectedFFTotal\":" + String(gotoUnexpectedFFTotal) + ",";
   json += "\"freeHeap\":" + String(ESP.getFreeHeap());
   json += "}";
   sendNoCacheHeaders();
@@ -1631,6 +2230,10 @@ void handleStatusPage() {
   logHttpRequest("STATUS");
   if (bridgeMode == BRIDGE_MODE_BT_MIN_WEB) {
     handleBtStatusPage();
+    return;
+  }
+  if (server.hasArg("compact") && server.arg("compact") == "1") {
+    handleCompactStatusPage();
     return;
   }
   if (bridgeMode == BRIDGE_MODE_BT_MIN_WEB) {
@@ -1680,7 +2283,7 @@ void handleStatusPage() {
     json += "\"locationSource\":\"" + jsonEscape(currentLocationSource) + "\",";
     json += "\"latitude\":" + String(siteLatitudeDeg, 6) + ",";
     json += "\"longitude\":" + String(siteLongitudeDeg, 6) + ",";
-    json += "\"mountBusy\":" + String(mountBusy ? "true" : "false") + ",";
+    json += "\"mountBusy\":" + String(queuedGotoOrSlewActive() ? "true" : "false") + ",";
     json += "\"mountCommFault\":" + String(mountCommFault ? "true" : "false") + ",";
     json += "\"cacheValid\":" + String(mountCurrentRaDecValid ? "true" : "false") + ",";
     json += "\"raDeg\":" + String(mountCurrentRA_deg, 6) + ",";
@@ -1692,7 +2295,10 @@ void handleStatusPage() {
     json += "\"mountCurrentRaDecAgeMs\":" + String(mountCurrentRaDecValid ? millis() - mountCurrentRaDecMs : 0) + ",";
     json += "\"mountCurrentAltAzAgeMs\":" + String(mountCurrentAltAzValid ? millis() - mountCurrentAltAzMs : 0) + ",";
     json += "\"pollIntervalMs\":" + String(pollIntervalMs) + ",";
-    json += "\"idlePollIntervalMs\":" + String(idlePollIntervalMs) + ",";
+    json += "\"commandDelayMs\":" + String(pollIntervalMs) + ",";
+    json += "\"pollTimeoutMs\":" + String(pollTimeoutMs) + ",";
+    json += "\"gotoTimeoutMs\":" + String(gotoTimeoutMs) + ",";
+    json += "\"commandStreamEnabled\":" + String(commandStreamEnabled ? "true" : "false") + ",";
     json += "\"btPostGotoFastPoll\":" + String((lastGotoAcceptedMs && millis() - lastGotoAcceptedMs < BT_POST_GOTO_FAST_POLL_WINDOW_MS) ? "true" : "false") + ",";
     json += "\"freeHeap\":" + String(ESP.getFreeHeap());
     json += "}";
@@ -1702,7 +2308,13 @@ void handleStatusPage() {
     return;
   }
   // Status pages do not directly poll the mount. Current-position fields are
-  // supplied by the demand-based independent mount poller.
+  // supplied by the demand-based serialized command stream. Keep the default
+  // route compact even for older browser pages that do not append
+  // ?compact=1; the expensive diagnostic payload is explicit only.
+  if (!(server.hasArg("detail") && server.arg("detail") == "advanced")) {
+    handleCompactStatusPage();
+    return;
+  }
 
   bool btConnected = false;
 #if HAS_CLASSIC_BT
@@ -1713,8 +2325,15 @@ void handleStatusPage() {
   int dispYear, dispMonth, dispDay, dispHour, dispMinute, dispSecond;
   currentLocalParts(dispYear, dispMonth, dispDay, dispHour, dispMinute, dispSecond);
 
-  String st = currentStateText();
-  String sys = systemHealthText();
+  // The normal UI only needs the compact fields and basic text. Building the
+  // advanced status blocks on every poll creates several large temporary
+  // Strings inside the HTTP server task. Other clients can request the full
+  // text explicitly with ?detail=advanced, preserving the existing endpoint.
+  const bool detailedStatusRequested = true;
+  String basicSt = basicStatusText();
+  String basicSys = basicSystemHealthText();
+  String st = detailedStatusRequested ? currentStateText() : basicSt;
+  String sys = detailedStatusRequested ? systemHealthText() : basicSys;
 
   String json;
   json.reserve(5000);
@@ -1767,6 +2386,7 @@ void handleStatusPage() {
   json += "\"lx200Port\":" + String(fullProtocolMode ? LX200_PORT : 0) + ",";
   json += "\"stellariumPort\":" + String(fullProtocolMode ? STELLARIUM_PORT : 0) + ",";
   json += "\"telnetPort\":" + String(fullProtocolMode ? TELNET_PORT : 0) + ",";
+  json += "\"telnetEnabled\":" + String(telnetEnabled ? "true" : "false") + ",";
   json += "\"telnetPasswordSet\":" + String(telnetPassword.length() ? "true" : "false") + ",";
   json += "\"telnetClientConnected\":" + String((telnetClient && telnetClient.connected()) ? "true" : "false") + ",";
   json += "\"telnetAuthenticated\":" + String(telnetAuthenticated ? "true" : "false") + ",";
@@ -1783,7 +2403,7 @@ void handleStatusPage() {
   json += "\"decDeg\":" + String(mountCurrentDec_deg, 6) + ",";
   json += "\"raHours\":" + String(mountCurrentRA_deg / 15.0, 6) + ",";
   json += "\"altAzCacheValid\":" + String(mountCurrentAltAzValid ? "true" : "false") + ",";
-  json += "\"altAzComputed\":false,";
+  json += "\"altAzComputed\":" + String(altAzComputed ? "true" : "false") + ",";
   json += "\"altDeg\":" + String(mountCurrentAlt_deg, 6) + ",";
   json += "\"azDeg\":" + String(mountCurrentAz_deg, 6) + ",";
   json += "\"mountCurrentRaDecAgeMs\":" + String(mountCurrentRaDecValid ? millis() - mountCurrentRaDecMs : 0) + ",";
@@ -1800,21 +2420,36 @@ void handleStatusPage() {
   json += "\"localMinute\":" + String(dispMinute) + ",";
   json += "\"localSecond\":" + String(dispSecond) + ",";
   json += "\"pollIntervalMs\":" + String(pollIntervalMs) + ",";
-  json += "\"idlePollIntervalMs\":" + String(idlePollIntervalMs) + ",";
+  json += "\"commandDelayMs\":" + String(pollIntervalMs) + ",";
+  json += "\"pollTimeoutMs\":" + String(pollTimeoutMs) + ",";
+  json += "\"gotoTimeoutMs\":" + String(gotoTimeoutMs) + ",";
+  json += "\"commandStreamEnabled\":" + String(commandStreamEnabled ? "true" : "false") + ",";
+  json += "\"gotoUnexpectedByteTotal\":" + String(gotoUnexpectedByteTotal) + ",";
+  json += "\"gotoUnexpectedFFTotal\":" + String(gotoUnexpectedFFTotal) + ",";
+  json += "\"gotoUnexpectedByteCycles\":" + String(gotoUnexpectedByteCycles) + ",";
+  json += "\"gotoUnexpectedFFCycles\":" + String(gotoUnexpectedFFCycles) + ",";
   json += "\"effectivePollIntervalMs\":" + String(effectiveMountPollIntervalMs()) + ",";
   json += "\"positionDemandActive\":" + String(positionDemandActive() ? "true" : "false") + ",";
   json += "\"btPostGotoFastPoll\":" + String((bridgeMode == BRIDGE_MODE_BT_MIN_WEB && lastGotoAcceptedMs && millis() - lastGotoAcceptedMs < BT_POST_GOTO_FAST_POLL_WINDOW_MS) ? "true" : "false") + ",";
   json += "\"backgroundPollFailCount\":" + String(backgroundPollFailCount) + ",";
+  json += "\"mountPollsStarted\":" + String(mountPollsStarted) + ",";
+  json += "\"mountPollsSucceeded\":" + String(mountPollsSucceeded) + ",";
+  json += "\"mountPollsDeferredBusy\":" + String(mountPollsDeferredBusy) + ",";
+  json += "\"mountPollsMissedDeadline\":" + String(mountPollsMissedDeadline) + ",";
+  json += "\"firstSuccessfulMountPollMs\":" + String(firstSuccessfulMountPollMs) + ",";
+  json += "\"lastSuccessfulMountPollMs\":" + String(lastSuccessfulMountPollMs) + ",";
+  json += "\"pollSchedulerLatencyCurrentMs\":" + String(lastPollSchedulerLatencyMs) + ",";
+  json += "\"pollSchedulerLatencyMaxMs\":" + String(maxPollSchedulerLatencyMs) + ",";
   json += "\"backgroundPollingAutoDisabled\":false,";
-  json += "\"mountPollingPolicy\":\"independent_interval_only\",";
+  json += "\"mountPollingPolicy\":\"serialized_command_stream\",";
   json += "\"positionApiPolicy\":\"applications_read_cache_only\",";
   json += "\"positionApiCacheReplies\":" + String(positionApiCacheReplies) + ",";
   json += "\"positionApiCacheMisses\":" + String(positionApiCacheMisses) + ",";
   json += "\"gotoQueueActive\":" + String(hasQueuedGoto() ? "true" : "false") + ",";
   json += "\"gotoQueueType\":\"" + String(queuedGotoTypeName(queuedGotoType)) + "\",";
   json += "\"gotoQueueAgeMs\":" + String(queuedGotoAgeMs()) + ",";
-  json += "\"gotoQueueTimeoutMs\":" + String(gotoQueueTimeoutMs) + ",";
-  json += "\"gotoQueueEffectiveTimeoutMs\":" + String(effectiveGotoQueueTimeoutMs()) + ",";
+  json += "\"gotoTimeoutMs\":" + String(gotoTimeoutMs) + ",";
+  json += "\"gotoEffectiveQueueTimeoutMs\":" + String(effectiveGotoTimeoutMs()) + ",";
   json += "\"gotoQueueAccepted\":" + String(gotoQueueAccepted) + ",";
   json += "\"gotoQueueStarted\":" + String(gotoQueueStarted) + ",";
   json += "\"gotoQueueTimedOut\":" + String(gotoQueueTimedOut) + ",";
@@ -1827,7 +2462,7 @@ void handleStatusPage() {
   json += "\"lastPersistentSaveAgeMs\":" + String(lastPersistentSaveMs == 0 ? 0 : millis() - lastPersistentSaveMs) + ",";
   json += "\"logAlert\":" + String(logAlertActive ? "true" : "false") + ",";
   json += "\"logAlertText\":\"" + jsonEscape(logAlertText) + "\",";
-  json += "\"mountBusy\":" + String(slewControllerBusy() ? "true" : "false") + ",";
+  json += "\"mountBusy\":" + String(queuedGotoOrSlewActive() ? "true" : "false") + ",";
   json += "\"mountAlive\":" + String(mountAlive() ? "true" : "false") + ",";
   json += "\"mountFault\":" + String(mountCommFault ? "true" : "false") + ",";
   json += "\"lastMountFault\":\"" + jsonEscape(lastMountFault) + "\",";
@@ -1844,8 +2479,8 @@ void handleStatusPage() {
   json += "\"safeAltLimitEnabled\":" + String(safeAltLimitEnabled ? "true" : "false") + ",";
   json += "\"safeAltMinDeg\":" + String(safeAltMinDeg, 3) + ",";
   json += "\"safeAltMaxDeg\":" + String(safeAltMaxDeg, 3) + ",";
-  json += "\"basicStatusText\":\"" + jsonEscape(basicStatusText()) + "\",";
-  json += "\"basicSystemText\":\"" + jsonEscape(basicSystemHealthText()) + "\",";
+  json += "\"basicStatusText\":\"" + jsonEscape(basicSt) + "\",";
+  json += "\"basicSystemText\":\"" + jsonEscape(basicSys) + "\",";
   json += "\"statusText\":\"" + jsonEscape(st) + "\",";
   json += "\"uptime\":\"" + jsonEscape(formatUptime()) + "\",";
   json += "\"cpuLoad\":\"" + jsonEscape(sampleWebCpuLoadText()) + "\",";
@@ -1854,13 +2489,54 @@ void handleStatusPage() {
   json += "\"pollSchedulerLatencyCurrentMs\":" + String(lastPollSchedulerLatencyMs) + ",";
   json += "\"pollSchedulerLatencyMaxMs\":" + String(maxPollSchedulerLatencyMs) + ",";
   json += "\"pollMissedDeadlineCount\":" + String(mountPollsMissedDeadline) + ",";
+  json += "\"softAlignmentPoints\":" + String(softAlignmentPointCount()) + ",";
+  json += "\"softAlignmentMeanAltErrorDeg\":" + String(softAlignmentMeanAltErrorDeg(), 3) + ",";
+  json += "\"softAlignmentMeanAzErrorDeg\":" + String(softAlignmentMeanAzErrorDeg(), 3) + ",";
+  json += "\"softAlignmentPendingGoto\":" + String(softAlignmentHasPendingGoto() ? "true" : "false") + ",";
+  json += "\"softAlignmentSyncReady\":" + String(softAlignmentIsSyncReady() ? "true" : "false") + ",";
+  json += "\"gotoTargetValid\":" + String(gotoDisplayTargetValid() ? "true" : "false") + ",";
+  json += "\"gotoTargetIsAltAz\":" + String(gotoDisplayTargetIsAltAz() ? "true" : "false") + ",";
+  json += "\"gotoRequestedRaDeg\":" + String(gotoDisplayRequestedRaDeg(), 6) + ",\"gotoRequestedDecDeg\":" + String(gotoDisplayRequestedDecDeg(), 6) + ",";
+  json += "\"gotoCorrectedRaDeg\":" + String(gotoDisplayCorrectedRaDeg(), 6) + ",\"gotoCorrectedDecDeg\":" + String(gotoDisplayCorrectedDecDeg(), 6) + ",";
+  json += "\"gotoRequestedAltDeg\":" + String(gotoDisplayRequestedAltDeg(), 6) + ",\"gotoRequestedAzDeg\":" + String(gotoDisplayRequestedAzDeg(), 6) + ",";
+  json += "\"gotoCorrectedAltDeg\":" + String(gotoDisplayCorrectedAltDeg(), 6) + ",\"gotoCorrectedAzDeg\":" + String(gotoDisplayCorrectedAzDeg(), 6) + ",";
+  json += "\"softAlignmentPointsData\":" + softAlignmentPointsJson() + ",";
   json += "\"freeHeap\":" + String(ESP.getFreeHeap()) + ",";
+#if defined(ESP32)
+  json += "\"minFreeHeap\":" + String(ESP.getMinFreeHeap()) + ",";
+#endif
+  json += "\"largestFreeBlock\":" + String(largestFreeHeapBytes()) + ",";
   json += "\"systemText\":\"" + jsonEscape(sys) + "\"";
   json += "}";
   sendNoCacheHeaders();
   server.sendHeader("Access-Control-Allow-Origin", "*");
   server.sendHeader("Connection", "close");
   server.send(200, "application/json", json);
+}
+
+static void applyMountTimingSettingsFromRequest() {
+  bool timingChanged = false;
+
+  if (server.hasArg("poll_timeout")) {
+    long v = server.arg("poll_timeout").toInt();
+    if (v < 0) v = 0;
+    if (v > 600000L) v = 600000L;
+    pollTimeoutMs = sanitizePollTimeoutMs((unsigned long)v);
+    timingChanged = true;
+  }
+
+  if (server.hasArg("goto_timeout")) {
+    long v = server.arg("goto_timeout").toInt();
+    if (v < 1000L) v = 1000L;
+    if (v > 600000L) v = 600000L;
+    gotoTimeoutMs = sanitizeGotoTimeoutMs((unsigned long)v);
+    timingChanged = true;
+  }
+
+  if (timingChanged) {
+    resetMountPollScheduler();
+    resetMountPollFailures();
+  }
 }
 
 void handleSetSiteTimePage() {
@@ -1893,14 +2569,6 @@ void handleSetSiteTimePage() {
     resetMountPollScheduler();
     resetMountPollFailures();
   }
-  if (server.hasArg("idlepoll")) {
-    long p = server.arg("idlepoll").toInt();
-    if (p < 0) p = 0;
-    if (p > 60000) p = 60000;
-    idlePollIntervalMs = (unsigned long)p;
-    resetMountPollScheduler();
-  }
-
   if (server.hasArg("throttle")) {
     long t = server.arg("throttle").toInt();
     if (t < 250) t = 250;
@@ -1908,10 +2576,13 @@ void handleSetSiteTimePage() {
     minClientPollIntervalMs = (unsigned long)t;
   }
 
+  applyMountTimingSettingsFromRequest();
+
   computeAltAzFromRaDec();
   savePersistentSettings();
-  LOG_TIME_I("Web site/poll update: lat=%.6f lon=%.6f offset=%d poll=%lu throttle=%lu",
-       siteLatitudeDeg, siteLongitudeDeg, utcOffsetMinutes, pollIntervalMs, minClientPollIntervalMs);
+  LOG_TIME_I("Web site/mount timing update: lat=%.6f lon=%.6f offset=%d delay=%lu pollTimeout=%lu gotoTimeout=%lu throttle=%lu",
+       siteLatitudeDeg, siteLongitudeDeg, utcOffsetMinutes, pollIntervalMs,
+       pollTimeoutMs, gotoTimeoutMs, minClientPollIntervalMs);
 
   if (wantsAjax()) sendAjaxOK("Site/time/polling saved");
   else {
@@ -1953,13 +2624,6 @@ void handleSetManualSiteTimePage() {
     resetMountPollScheduler();
     resetMountPollFailures();
   }
-  if (server.hasArg("idlepoll")) {
-    long p = server.arg("idlepoll").toInt();
-    if (p < 0) p = 0;
-    if (p > 60000) p = 60000;
-    idlePollIntervalMs = (unsigned long)p;
-    resetMountPollScheduler();
-  }
   if (server.hasArg("throttle")) {
     long t = server.arg("throttle").toInt();
     if (t < 250) t = 250;
@@ -1967,12 +2631,14 @@ void handleSetManualSiteTimePage() {
     minClientPollIntervalMs = (unsigned long)t;
   }
 
+  applyMountTimingSettingsFromRequest();
+
   computeAltAzFromRaDec();
   bool savedOk = savePersistentSettings();
-  LOGI("Manual site/time update: lat=%.6f lon=%.6f offset=%d date=%04d-%02d-%02d time=%02d:%02d:%02d poll=%lu throttle=%lu",
+  LOGI("Manual site/time update: lat=%.6f lon=%.6f offset=%d date=%04d-%02d-%02d time=%02d:%02d:%02d delay=%lu pollTimeout=%lu gotoTimeout=%lu throttle=%lu",
        siteLatitudeDeg, siteLongitudeDeg, utcOffsetMinutes,
        localYear, localMonth, localDay, localHour, localMinute, localSecond,
-       pollIntervalMs, minClientPollIntervalMs);
+       pollIntervalMs, pollTimeoutMs, gotoTimeoutMs, minClientPollIntervalMs);
 
   if (wantsAjax()) {
     if (savedOk) sendAjaxOK("Manual site/time saved");
@@ -2026,20 +2692,14 @@ void handleSetDeviceSiteTimePage() {
     resetMountPollScheduler();
     resetMountPollFailures();
   }
-  if (server.hasArg("idlepoll")) {
-    long p = server.arg("idlepoll").toInt();
-    if (p < 0) p = 0;
-    if (p > 60000) p = 60000;
-    idlePollIntervalMs = (unsigned long)p;
-    resetMountPollScheduler();
-  }
-
   if (server.hasArg("throttle")) {
     long t = server.arg("throttle").toInt();
     if (t < 250) t = 250;
     if (t > 60000) t = 60000;
     minClientPollIntervalMs = (unsigned long)t;
   }
+
+  applyMountTimingSettingsFromRequest();
 
   computeAltAzFromRaDec();
   savePersistentSettings();
@@ -2371,6 +3031,25 @@ void handleGetRaDecWebPage() {
   }
 }
 
+void handleMountRebaselinePage() {
+  logHttpRequest("MOUNT_REBASELINE");
+  if (!rebaselineMountPosition()) {
+    if (wantsAjax()) sendAjaxFail("Mount re-baseline rejected while a GOTO or foreground mount command is active");
+    else {
+      server.sendHeader("Location", "/");
+      server.send(409, "text/plain", "Mount re-baseline rejected while mount is busy");
+    }
+    return;
+  }
+
+  if (wantsAjax()) {
+    sendAjaxOK("Mount position cache cleared; next valid mount response will establish the baseline");
+  } else {
+    server.sendHeader("Location", "/");
+    server.send(303, "text/plain", "Mount position cache cleared; next valid response will establish the baseline");
+  }
+}
+
 void handleGetAltAzWebPage() {
   logHttpRequest("GET_ALTAZ_WEB");
   if (slewControllerPendingOrRunning()) {
@@ -2385,10 +3064,10 @@ void handleGetAltAzWebPage() {
   queueAsyncAltAzRead();
 
   if (wantsAjax()) {
-    sendAjaxOK("Alt/Az read queued");
+    sendAjaxOK("RA/Dec read queued; Alt/Az will be derived from the fresh position");
   } else {
     server.sendHeader("Location", "/");
-    server.send(302, "text/plain", "Alt/Az read queued");
+    server.send(302, "text/plain", "RA/Dec read queued; Alt/Az will be derived from the fresh position");
   }
 }
 
@@ -2420,6 +3099,8 @@ void handleWebGotoRaDecPage() {
   // position with the target here; the top banner must show actual/current
   // mount position, not the requested target.
   markPositionDemand("web RA/Dec GOTO");
+  softAlignmentMarkGoto(raDeg, decDeg,
+                        server.hasArg("object") ? server.arg("object") : String("GOTO target"));
   queueAsyncSlew(raDeg, decDeg);
 
   if (wantsAjax()) {
@@ -2459,6 +3140,13 @@ void handleWebGotoAltAzPage() {
   // Alt/Az with the target here; the top banner must remain actual/current
   // position until the mount reports or the slew completes.
   markPositionDemand("web Alt/Az GOTO");
+  if (server.hasArg("object")) {
+    double objectRaDeg = 0.0;
+    double objectDecDeg = 0.0;
+    if (altAzToRaDec(altDeg, azDeg, objectRaDeg, objectDecDeg)) {
+      softAlignmentMarkGoto(objectRaDeg, objectDecDeg, server.arg("object"));
+    }
+  }
   queueAsyncAltAzSlew(altDeg, azDeg);
 
   if (wantsAjax()) {
@@ -2541,46 +3229,22 @@ void handleSetWiFiPage() {
 
   if (bridgeMode == BRIDGE_MODE_BT_MIN_WEB) {
     staRuntimeDisabled = false;
-    String apUrl = "http://" + apIp + "/";
     WiFi.mode(WIFI_STA);
-    startFallbackAP();
-    bool ok = connectConfiguredSTA();
-    if (ok) {
-      wifiModeText = "STA-only/AP-only + Bluetooth";
-      saveLastStaIp(WiFi.localIP().toString());
-    } else {
-      wifiModeText = "AP only + Bluetooth";
-    }
-    String url = ok ? ("http://" + WiFi.localIP().toString() + "/") : apUrl;
-    String msg = ok
-      ? ("STA WiFi saved and connected at " + WiFi.localIP().toString() + ". Bluetooth remains enabled. Redirecting...")
-      : ("STA WiFi saved, but connection failed: " + lastWifiStatus + ". Bluetooth remains enabled. AP fallback remains " + apUrl);
+    apRunning = false;
+    connectConfiguredSTA();
+    String msg = "STA WiFi saved; connection is running asynchronously. Bluetooth remains enabled. AP recovery starts after 5 failed STA attempts within 60 seconds.";
 
     if (wantsAjax()) {
-      if (ok) sendAjaxRedirectOK(msg, url, 1500);
-      else sendAjaxOK(msg);
+      sendAjaxOK(msg);
     } else {
       String page;
       page.reserve(1900);
       page += F("<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>");
       page += F("<title>NexStar WiFi Switch</title>");
       page += F("<style>body{font-family:Arial,sans-serif;background:#111;color:#eee;margin:20px}.box{border:1px solid #444;background:#1b1b1b;border-radius:8px;padding:14px;max-width:560px}a{color:#8cf}</style>");
-      if (ok) {
-        page += F("<script>setTimeout(function(){location.href='");
-        page += url;
-        page += F("'},1500);</script>");
-      }
       page += F("</head><body><div class='box'><h2>Switching To STA WiFi</h2><p>");
       page += htmlEscape(msg);
-      page += F("</p><p>STA target: <a href='");
-      page += url;
-      page += F("'>");
-      page += url;
-      page += F("</a></p><p>AP fallback: <a href='");
-      page += apUrl;
-      page += F("'>");
-      page += apUrl;
-      page += F("</a></p></div></body></html>");
+      page += F("</p><p>The STA address will appear in Status after association. AP recovery starts after 5 failed STA attempts within 60 seconds.</p></div></body></html>");
       sendNoCacheHeaders();
       server.sendHeader("Connection", "close");
       server.send(200, "text/html", page);
@@ -2589,18 +3253,14 @@ void handleSetWiFiPage() {
   }
 
   WiFi.mode(WIFI_STA);
-  startFallbackAP();
-  bool ok = connectConfiguredSTA();
-  LOG_WIFI_I("STA WiFi connect after save result: %s ip=%s", ok ? "connected" : "failed", WiFi.localIP().toString().c_str());
+  apRunning = false;
+  connectConfiguredSTA();
+  LOG_WIFI_I("STA WiFi connection after save scheduled; AP recovery starts after 5 attempts in 60 seconds");
 
   if (wantsAjax()) {
-    if (ok) {
-      String url = "http://" + WiFi.localIP().toString() + "/";
-      sendAjaxRedirectOK("WiFi STA saved and connected: " + WiFi.localIP().toString() + ". Redirecting...", url, 1200);
-    }
-    else sendAjaxOK("WiFi STA saved, but connection failed: " + lastWifiStatus + ". AP fallback remains active.");
+    sendAjaxOK("WiFi STA saved; connection is running asynchronously. AP recovery starts after 5 failed attempts in 60 seconds.");
   } else {
-    server.sendHeader("Location", ok ? ("http://" + WiFi.localIP().toString() + "/") : "/");
+    server.sendHeader("Location", "/");
     server.send(302, "text/plain", "Redirecting");
   }
 }
@@ -2635,6 +3295,55 @@ String extractJsonString(const String &body, const String &key) {
   if (q2 < 0) return "";
   return body.substring(q1 + 1, q2);
 }
+
+bool fetchApproxLocationFromInternet();
+
+#if defined(ESP32)
+static void approxIpFetchTask(void*) {
+  fetchApproxLocationFromInternet();
+  approxIpFetchRunning = false;
+  approxIpFetchTaskHandle = nullptr;
+  vTaskDelete(nullptr);
+}
+
+static bool queueApproxLocationFetch() {
+  if (!staConnected || WiFi.status() != WL_CONNECTED) {
+    approxIpLocationStatus = "STA WiFi is not connected";
+    return false;
+  }
+  if (approxIpFetchRequested || approxIpFetchRunning) return true;
+  approxIpLocationValid = false;
+  approxIpLocationStatus = "Approx IP location fetch queued";
+  approxIpFetchRequested = true;
+  return true;
+}
+
+static void serviceApproxLocationFetch() {
+  if (!approxIpFetchRequested || approxIpFetchRunning) return;
+  approxIpFetchRequested = false;
+  approxIpFetchRunning = true;
+  BaseType_t created = xTaskCreatePinnedToCore(approxIpFetchTask,
+                                               "ip_geo",
+                                               6144,
+                                               nullptr,
+                                               1,
+                                               &approxIpFetchTaskHandle,
+                                               1);
+  if (created != pdPASS) {
+    approxIpFetchRunning = false;
+    approxIpFetchTaskHandle = nullptr;
+    approxIpLocationStatus = "Could not start IP location task";
+    LOG_TIME_E("IP geolocation task creation failed");
+  } else {
+    LOG_TIME_I("IP geolocation fetch started asynchronously");
+  }
+}
+#else
+static bool queueApproxLocationFetch() {
+  return fetchApproxLocationFromInternet();
+}
+static void serviceApproxLocationFetch() {}
+#endif
 
 bool fetchApproxLocationFromInternet() {
   approxIpLocationValid = false;
@@ -2712,12 +3421,14 @@ void handleFetchIpLocationPage() {
   logHttpRequest("FETCH_IP_LOCATION");
   LOG_SET_I("Setup button pressed: Get Approx Internet Location");
   LOG_TIME_I("Web requested approximate internet location fetch");
-  bool ok = fetchApproxLocationFromInternet();
+  bool ok = queueApproxLocationFetch();
 
   String msg;
-  if (ok) {
+  if (ok && approxIpLocationValid) {
     msg = "Approx location fetched: " + String(approxIpLatitudeDeg, 6) + ", " + String(approxIpLongitudeDeg, 6);
     if (approxIpLocationText.length()) msg += " (" + approxIpLocationText + ")";
+  } else if (ok) {
+    msg = "Approx location fetch queued; check Time/Location status for the result.";
   } else {
     msg = approxIpLocationStatus;
   }
@@ -2781,12 +3492,12 @@ void handleSetNtpPage() {
   bool saveOk = savePersistentSettings();
   LOG_SET_I("NTP settings persistent save: %s", saveOk ? "ok" : "failed");
   LOG_TIME_D("NTP settings changed in RAM: enabled=%d server1=%s server2=%s tz=%s save=%s", ntpEnabled ? 1 : 0, ntpServer1, ntpServer2, tzRule, saveOk ? "ok" : "failed");
-  bool syncOk = false;
-  if (ntpEnabled && staConnected && WiFi.status() == WL_CONNECTED) syncOk = syncTimeFromNTP(true);
+  bool syncQueued = false;
+  if (ntpEnabled && staConnected && WiFi.status() == WL_CONNECTED) syncQueued = syncTimeFromNTP(true);
 
   String msg = "NTP settings saved";
   if (ntpEnabled) {
-    msg += syncOk ? " and synced" : " (waiting for STA/internet sync)";
+    msg += syncQueued ? "; synchronization queued" : " (waiting for STA/internet sync)";
   } else {
     msg += " (disabled)";
   }
@@ -2824,12 +3535,12 @@ void handleSyncNtpPage() {
     return;
   }
 
-  bool ok = syncTimeFromNTP(true);
-  LOG_TIME_I("NTP Sync Now result: %s", ok ? "success" : "failed");
+  bool queued = syncTimeFromNTP(true);
+  LOG_TIME_I("NTP Sync Now result: %s", queued ? "queued" : "not queued");
 
   if (wantsAjax()) {
-    if (ok) sendAjaxOK("NTP sync successful");
-    else sendAjaxFail("NTP sync failed");
+    if (queued) sendAjaxOK("NTP sync queued");
+    else sendAjaxFail("NTP sync could not be queued");
   } else {
     server.sendHeader("Location", "/");
     server.send(302, "text/plain", "Redirecting");
@@ -2935,13 +3646,54 @@ void handleSetApPage() {
   }
 }
 
+void handleSetTelnetPage() {
+  logHttpRequest("SET_TELNET");
+  bool requested = server.hasArg("enabled") &&
+                   (server.arg("enabled") == "1" ||
+                    server.arg("enabled").equalsIgnoreCase("true") ||
+                    server.arg("enabled").equalsIgnoreCase("on"));
+  bool changed = telnetEnabled != requested;
+  telnetEnabled = requested;
+  bool saveOk = savePersistentSettings();
+
+  if (saveOk && changed) {
+    scheduleRestart("Telnet console setting change");
+    LOG_SET_I("Telnet console setting changed: %s; restart scheduled",
+              telnetEnabled ? "enabled" : "disabled");
+  }
+
+  String message;
+  if (!saveOk) {
+    message = "Telnet setting save failed";
+  } else if (changed) {
+    message = String("Telnet console ") + (telnetEnabled ? "enabled" : "disabled") +
+              "; device will restart to apply the setting";
+  } else {
+    message = String("Telnet console remains ") + (telnetEnabled ? "enabled" : "disabled");
+  }
+
+  if (wantsAjax()) {
+    if (!saveOk) sendAjaxFail(message);
+    else if (changed) sendAjaxRedirectOK(message, "/", 3500);
+    else sendAjaxOK(message);
+    return;
+  }
+
+  server.sendHeader("Location", "/");
+  server.send(302, "text/plain", message);
+}
+
 void handleClearWiFiPage() {
   logHttpRequest("CLEAR_WIFI");
   LOG_SET_I("Setup button pressed: Reset WiFi To AP Only");
   clearWiFiConfig();
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_STA);
-  startFallbackAP();
+  // Clearing credentials is an intentional AP-only transition.  Do not
+  // erase the radio configuration twice or select STA mode before starting
+  // the recovery AP; either can leave the setup network unavailable.
+  WiFi.disconnect(false, false);
+  WiFi.mode(WIFI_AP);
+  apRunning = false;
+  startFallbackAP(true);
   wifiModeText = "AP";
   lastWifiStatus = "WiFi config cleared; AP fallback active";
 
@@ -2986,7 +3738,7 @@ bool isRoutinePollPath(const String &path) {
 
 void logHttpRequest(const char* where) {
   String path = server.uri();
-  currentWebRequestPath = path.c_str();
+  currentWebRequestPath = path;
 
   bool alpacaPath = path.startsWith("/management") || path.startsWith("/api/");
   if (alpacaPath) alpacaHttpRequests++;
@@ -3034,47 +3786,16 @@ void handleMountTestPage() {
   s += "ESP32 mount RX GPIO: " + String(MOUNT_RX_PIN) + "\n";
   s += "ESP32 mount TX GPIO: " + String(MOUNT_TX_PIN) + "\n";
   s += "Baud: " + String(MOUNT_BAUD) + "\n";
-  s += "Test: send '?' and wait for '#'\n\n";
+  s += "Test: queue a serialized E position read and return immediately\n\n";
 
-  int drained = 0;
-  while (mountRawAvailable()) {
-    int d = mountReadRawByte();
-    drained++;
-    s += "Drained before test: 0x" + String(d, HEX);
-    if (d >= 32 && d <= 126) {
-      s += " '";
-      s += (char)d;
-      s += "'";
-    }
-    s += "\n";
-  }
-  if (drained == 0) s += "No pre-existing serial bytes to drain.\n";
-
-  Serial.println("[MOUNT_TEST] sending '?' handshake on UART2");
-  mountWriteRawByte((uint8_t)'?');
-  mountFlush();
-
-  unsigned long start = millis();
-  int got = -1;
-  while (millis() - start < 1500) {
-    if (mountRawAvailable()) {
-      got = mountReadRawByte();
-      break;
-    }
-    delay(1);
-    yield();
-  }
-
-  if (got < 0) {
-    s += "\nResult: NO RESPONSE within 1500 ms\n";
-    Serial.println("[MOUNT_TEST] no response");
+  bool queued = !mountCommandPathBusy();
+  if (queued) {
+    requestMountPositionRead(false, "web mount test");
+    s += "Result: position read queued; the main loop was not blocked.\n";
+    Serial.println("[MOUNT_TEST] serialized background position read queued");
   } else {
-    char c = (got >= 32 && got <= 126) ? (char)got : '.';
-    s += "\nResult byte: 0x" + String(got, HEX) + " '";
-    s += c;
-    s += "'\n";
-    s += (got == '#') ? "Handshake: OK\n" : "Handshake: FAILED, expected '#'\n";
-    Serial.printf("[MOUNT_TEST] got 0x%02X '%c'\n", got, c);
+    s += "Result: mount command path is busy; no second command was sent.\n";
+    Serial.println("[MOUNT_TEST] rejected because serialized mount command path is busy");
   }
 
   s += "\nWiring check:\n";
@@ -3082,11 +3803,11 @@ void handleMountTestPage() {
   s += "ESP32 GPIO16 RX <- level converter TTL TX\n";
   s += "Converter RS232 side -> NexStar hand controller serial port\n";
   s += "Common ground required on TTL side.\n";
-  s += "\nIf result is 0x3F '?', ESP32 is likely reading back its own transmitted byte or TX/RX/level path is wrong.\n";
+  s += "\nInspect /status or the serial log for the background read result.\n";
 
   sendNoCacheHeaders();
   server.sendHeader("Connection", "close");
-  server.send(200, "text/plain", s);
+  server.send(queued ? 202 : 409, "text/plain", s);
 }
 
 void handleHttpsSetupRedirectPage() {
@@ -3148,12 +3869,22 @@ void scheduleHttpsSetupStop(unsigned long delayMs) {
 }
 
 void serviceHttpsSetupStop() {
+  if (httpsNormalHttpSuspendPending && httpsSetupServerHandle) {
+    httpsNormalHttpSuspendPending = false;
+    suspendNormalHttpServersForHttps();
+    httpsNormalHttpSuspended = true;
+  }
+
   if (httpsSetupServerHandle && httpsSetupStopAtMillis != 0 && (long)(millis() - httpsSetupStopAtMillis) >= 0) {
     httpd_handle_t h = httpsSetupServerHandle;
     httpsSetupServerHandle = NULL;
     httpsSetupStopAtMillis = 0;
     Serial.println("[HTTPS] stopping GPS Sync HTTPS server after completed sync");
     httpd_ssl_stop(h);
+    if (httpsNormalHttpSuspended) {
+      resumeNormalHttpServersAfterHttps();
+      httpsNormalHttpSuspended = false;
+    }
   }
 }
 
@@ -3166,6 +3897,11 @@ void handleStartHttpsPage() {
   }
 
   startHttpsSetupServer();
+  if (httpsSetupServerHandle) {
+    httpsNormalHttpSuspendPending = true;
+    // Bound an abandoned GPS Sync session so the normal HTTP UI is restored.
+    httpsSetupStopAtMillis = millis() + 300000UL;
+  }
 
   String target = String("https://") + WiFi.softAPIP().toString() + "/";
   if (WiFi.status() == WL_CONNECTED && !requestCameFromApSubnet()) {
@@ -3210,6 +3946,19 @@ void handleHttpHealthPage() {
   sendNoCacheHeaders();
   server.sendHeader("Connection", "close");
   server.send(200, "text/plain", s);
+}
+
+void handleHelpPage() {
+  logHttpRequest("HELP");
+  String page;
+  page.reserve(5000);
+  page += F("<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><meta http-equiv='Cache-Control' content='no-store'><title>NexStar Help</title><style>body{font-family:Arial;background:#0b1020;color:#edf2ff;margin:0;padding:14px;line-height:1.4}.wrap{max-width:900px;margin:auto}.card{background:#151c2f;border:1px solid #2b3654;border-radius:12px;padding:14px;margin:10px 0}h1{font-size:22px;margin:0 0 12px}h2{font-size:18px;margin:4px 0 8px}a{display:inline-block;background:#1b2742;color:#edf2ff;border:1px solid #2b3654;border-radius:8px;padding:8px 12px;text-decoration:none;font-weight:bold}pre{white-space:pre-wrap;background:#080d1a;border:1px solid #2b3654;border-radius:8px;padding:10px;color:#8dffba}.small{color:#a9b4cf;font-size:13px}</style></head><body><div class='wrap'><div class='card'><h1>NexStar Protocol Converter Help</h1><p class='small'>");
+  page += FW_NAME;
+  page += F(" ");
+  page += FW_VERSION;
+  page += F("</p><a href='/'>Back to main UI</a></div><div class='card'><h2>Mount scheduler</h2><p>The mount UART is single-command. Reads, GOTOs, nudges, and diagnostics are serialized through one command stream.</p><ul><li>Client reads are queued and served by the background scheduler.</li><li>No position read is sent while a GOTO is active or completion is unknown.</li><li>After a GOTO @, the bridge performs one fresh RA/Dec verification read.</li><li>The requested GOTO target never replaces the last verified mount cache.</li></ul></div><div class='card'><h2>Web controls</h2><p>Use Control for catalog/GOTO/nudge operations, Setup for site/time, command delay, poll timeout, GOTO timeout, Wi-Fi, safety limits, and multipoint alignment, and Status/Logs for scheduler counters and faults.</p></div><div class='card'><h2>Serial / Telnet commands</h2><pre>help | ? &nbsp; help mount &nbsp; help mode &nbsp; help wifi &nbsp; help status<br>status &nbsp; health &nbsp; tasks &nbsp; get &nbsp; getaltaz<br>rawmount E|Z (configured poll_timeout) &nbsp; rates &nbsp; drain<br>command_delay [ms] &nbsp; poll_timeout [ms] &nbsp; goto_timeout [ms] &nbsp; command_stream on|off<br>modewifi &nbsp; modebt &nbsp; web status|on|off|toggle &nbsp; wifi status|on|off|toggle &nbsp; reboot</pre></div><div class='card'><h2>Useful endpoints</h2><pre>/status<br>/logs<br>/http_health<br>/getradecweb?ajax=1<br>/getaltazweb?ajax=1</pre></div></div></body></html>");
+  sendNoCacheHeaders();
+  server.send(200, "text/html", page);
 }
 
 void handleTimeLocationStatusPage() {
@@ -3313,7 +4062,7 @@ void sendMinimalWebPage() {
   page += F("</span><br><b>STA:</b> <span id='sta'>");
   page += (staConnected ? WiFi.localIP().toString() : String("not connected"));
   page += F("</span><br><b>Mount:</b> <span id='mnt'>");
-  page += mountCommFault ? F("fault") : (mountBusy ? F("busy") : F("ready"));
+  page += mountCommFault ? F("fault") : (queuedGotoOrSlewActive() ? F("busy") : F("ready"));
   page += F("</span><br><b>Mount uptime:</b> <span id='mountUptime'>");
   page += htmlEscape(formatMountUptime());
   page += F(" h:mm");
@@ -3339,7 +4088,7 @@ void sendMinimalWebPage() {
   page += htmlEscape(lx200BtLastReply.length() ? lx200BtLastReply : String("none"));
   page += F("</span><br><b>Last unsupported:</b> <span id='lastbad'>");
   page += htmlEscape(lx200BtLastUnhandled.length() ? lx200BtLastUnhandled : String("none"));
-  page += F("</span><br><b>Mount poll:</b> <span id='pollms'>");
+  page += F("</span><br><b>Command delay:</b> <span id='pollms'>");
   page += pollIntervalMs == 0 ? String("off") : String(pollIntervalMs) + " ms";
   page += F("</span><br><span id='live' class='small'>loading live status...</span></div><div class='box'><a class='btn' href='/mode?radio=wifi'>WiFi</a>");
   page += F("<button onclick=\"location.reload()\">Refresh</button></div>");
@@ -3394,7 +4143,75 @@ void handleRoot() {
   // v3.30 recovery: port 80 must always answer with the normal UI.
   // HTTPS experiments stay separate and must not break HTTP reachability.
   if (bridgeMode == BRIDGE_MODE_BT_MIN_WEB) sendMinimalWebPage();
-  else sendWebPage();
+  else sendStaticWebPage();
+}
+
+void handleAlignmentStatusPage() {
+  logHttpRequest("ALIGNMENT_STATUS");
+  String json;
+  json.reserve(420);
+  json += "{\"ok\":true";
+  json += ",\"enabled\":" + String(softAlignmentEnabled() ? "true" : "false");
+  json += ",\"points\":" + String(softAlignmentPointCount());
+  json += ",\"hasModel\":" + String(softAlignmentHasModel() ? "true" : "false");
+  json += ",\"ready\":" + String(softAlignmentIsReady() ? "true" : "false");
+  json += ",\"meanAltErrorDeg\":" + String(softAlignmentMeanAltErrorDeg(), 4);
+  json += ",\"meanAzErrorDeg\":" + String(softAlignmentMeanAzErrorDeg(), 4);
+  json += ",\"lastResidualDeg\":" + String(softAlignmentLastResidualDeg(), 4);
+  json += ",\"pendingGoto\":" + String(softAlignmentHasPendingGoto() ? "true" : "false");
+  json += ",\"syncReady\":" + String(softAlignmentIsSyncReady() ? "true" : "false");
+  json += ",\"pointsData\":" + softAlignmentPointsJson();
+  json += ",\"status\":\"" + jsonEscape(softAlignmentStatusText()) + "\"}";
+  sendJson(json);
+}
+
+void handleAlignmentActionPage() {
+  logHttpRequest("ALIGNMENT_ACTION");
+  String action = server.hasArg("action") ? server.arg("action") : "";
+  action.toLowerCase();
+
+  if (action == "clear") {
+    softAlignmentClear();
+    if (wantsAjax()) sendAjaxOK("Alignment model cleared");
+    else { server.sendHeader("Location", "/"); server.send(302, "text/plain", "Alignment model cleared"); }
+    return;
+  }
+  if (action == "enable") {
+    softAlignmentSetEnabled(!server.hasArg("enabled") || server.arg("enabled") != "0");
+    if (wantsAjax()) sendAjaxOK(softAlignmentEnabled() ? "Alignment correction enabled" : "Alignment correction disabled");
+    else { server.sendHeader("Location", "/"); server.send(302, "text/plain", "Alignment setting updated"); }
+    return;
+  }
+  if (action == "remove") {
+    if (!server.hasArg("index")) {
+      sendAjaxFail("Alignment point index is required");
+      return;
+    }
+    String message;
+    bool ok = softAlignmentRemovePoint((uint8_t)server.arg("index").toInt(), message);
+    if (ok) sendAjaxOK(message);
+    else sendAjaxFail(message);
+    return;
+  }
+  if (action == "sync") {
+    if (slewControllerPendingOrRunning()) {
+      sendAjaxFail("Mount is busy; wait for the GOTO to finish before Sync");
+      return;
+    }
+    String message;
+    bool ok = softAlignmentSyncPendingGoto(message);
+    if (ok) sendAjaxOK(message);
+    else sendAjaxFail(message);
+    return;
+  }
+  if (action == "sync_altaz") {
+    String message;
+    bool ok = softAlignmentSyncPendingGoto(message);
+    if (ok) sendAjaxOK(message);
+    else sendAjaxFail(message);
+    return;
+  }
+  sendAjaxFail("Unknown alignment action");
 }
 
 void handleManagementApiVersions() {
@@ -3428,8 +4245,6 @@ void handleTelescopeGet(const String &action) {
     markPositionDemand("Alpaca position GET");
   }
 
-  serviceMountPolling();
-
   if (action == "name") sendAlpacaValue("\"Original NexStar 8\"");
   else if (action == "description") sendAlpacaValue("\"Portable ESP8266/ESP32/ESP32-S2 bridge for original NexStar serial protocol\"");
   else if (action == "driverinfo") sendAlpacaValue("\"Alpaca plus LX200 WiFi/Bluetooth SkySafari bridge with cached polling\"");
@@ -3438,34 +4253,46 @@ void handleTelescopeGet(const String &action) {
   else if (action == "connected") sendAlpacaValue(alpacaConnected ? "true" : "false");
   else if (action == "supportedactions") sendAlpacaValue("[]");
 
-  else if (action == "rightascension") sendAlpacaValue(String(cachedRA_deg / 15.0, 8));
-  else if (action == "declination") sendAlpacaValue(String(cachedDec_deg, 8));
+  else if (action == "rightascension") {
+    double ra = cachedRA_deg;
+    double dec = cachedDec_deg;
+    mountPositionApiRaDec(ra, dec, nullptr);
+    sendAlpacaValue(String(ra / 15.0, 8));
+  }
+  else if (action == "declination") {
+    double ra = cachedRA_deg;
+    double dec = cachedDec_deg;
+    mountPositionApiRaDec(ra, dec, nullptr);
+    sendAlpacaValue(String(dec, 8));
+  }
 
   else if (action == "altitude") {
-    double alt, az;
-    getAltAz(alt, az, false);
-    sendAlpacaValue(String(cachedAlt_deg, 8));
+    double alt = cachedAlt_deg;
+    double az = cachedAz_deg;
+    mountPositionApiAltAz(alt, az, nullptr);
+    sendAlpacaValue(String(alt, 8));
   }
 
   else if (action == "azimuth") {
-    double alt, az;
-    getAltAz(alt, az, false);
-    sendAlpacaValue(String(cachedAz_deg, 8));
+    double alt = cachedAlt_deg;
+    double az = cachedAz_deg;
+    mountPositionApiAltAz(alt, az, nullptr);
+    sendAlpacaValue(String(az, 8));
   }
 
   else if (action == "targetrightascension") sendAlpacaValue(String(targetRA_deg / 15.0, 8));
   else if (action == "targetdeclination") sendAlpacaValue(String(targetDec_deg, 8));
   else if (action == "destinationrightascension") sendAlpacaValue(String(targetRA_deg / 15.0, 8));
   else if (action == "destinationdeclination") sendAlpacaValue(String(targetDec_deg, 8));
-  else if (action == "slewing") sendAlpacaValue(slewControllerBusy() ? "true" : "false");
+  else if (action == "slewing") sendAlpacaValue(queuedGotoOrSlewActive() ? "true" : "false");
 
   else if (action == "tracking") sendAlpacaValue("true");
   else if (action == "canslew") sendAlpacaValue("true");
   else if (action == "canslewasync") sendAlpacaValue("true");
   else if (action == "canslewaltaz") sendAlpacaValue("true");
   else if (action == "canslewaltazasync") sendAlpacaValue("false");
-  else if (action == "cansync") sendAlpacaValue("false");
-  else if (action == "cansyncaltaz") sendAlpacaValue("false");
+  else if (action == "cansync") sendAlpacaValue("true");
+  else if (action == "cansyncaltaz") sendAlpacaValue("true");
   else if (action == "canpark") sendAlpacaValue("false");
   else if (action == "canunpark") sendAlpacaValue("false");
   else if (action == "canfindhome") sendAlpacaValue("false");
@@ -3666,6 +4493,17 @@ void handleTelescopePut(const String &action) {
   if (action == "targetdeclination") {
     targetDec_deg = alpacaPutValue("TargetDeclination").toFloat();
     sendAlpacaOK();
+    return;
+  }
+
+  if (action == "synctocoordinates" || action == "sync") {
+    if (mountCommandPathBusy()) {
+      sendAlpacaError(1024, "Mount busy; soft alignment point not recorded");
+      return;
+    }
+    String message;
+    if (softAlignmentSyncPendingGoto(message)) sendAlpacaOK();
+    else sendAlpacaError(1025, message);
     return;
   }
 
@@ -3906,23 +4744,32 @@ void printHelpWifi() {
 
 void printHelpMount() {
   Serial.println();
-  Serial.println("=== Mount and Polling Commands ===");
+  Serial.println("=== Mount Command Stream ===");
   Serial.println("  testinit");
   Serial.println("      Test the NexStar '?' handshake and safe E-command payload read.");
   Serial.println("  get");
   Serial.println("      Query and print current RA/Dec.");
   Serial.println("  getaltaz");
   Serial.println("      Query and print current Alt/Az.");
+  Serial.println("  rebaseline");
+  Serial.println("      Discard the cached RA/Dec and establish a new baseline on the next valid poll.");
+  Serial.println("  rawmount E|Z (uses configured poll_timeout)");
+  Serial.println("      Serial-only diagnostic: send E or Z directly, without '?', and print four raw bytes.");
+  Serial.println("      Pending input bytes are reported as stale; use only when no mount command is active.");
+  Serial.println("  rawcycle [minutes] [reads_per_goto]");
+  Serial.println("      Serial-only test: direct handshake+Z reads, then raw handshake+A GOTO every N valid reads.");
   Serial.println("  pos | current_state | currentstate | state");
   Serial.println("      Print cached telescope coordinates and current bridge state.");
   Serial.println("  rates");
-  Serial.println("      Show all four nudge rates, mount poll interval, and client-poll throttle.");
-  Serial.println("  mountpoll | mountpoll <ms>");
-  Serial.println("      Get or set the active mount poll interval. 0 turns it off.");
+  Serial.println("      Show all four nudge rates, command delay, and client-poll throttle.");
+  Serial.println("  command_delay | command_delay <ms>");
+  Serial.println("      Get or set the delay after a completed mount command. 0 turns the stream off.");
   Serial.println("  nudge az+ | nudge az- | nudge alt+ | nudge alt-");
   Serial.println("      Perform one relative Alt/Az nudge using nudge-rate slot 2.");
   Serial.println("  drain");
   Serial.println("      Drain and print pending bytes from the mount serial input.");
+  Serial.println("  mounttrace");
+  Serial.println("      Dump the timestamped RX/TX mount trace ring from the latest GOTO.");
 }
 
 void printHelpStatus() {
@@ -3983,13 +4830,32 @@ void printHelpTopic(const String &topicRaw) {
     Serial.println("=== getaltaz ===");
     Serial.println("  getaltaz");
     Serial.println("      Query the mount and print current Alt/Az.");
-  } else if (topic == "rates" || topic == "poll" || topic == "mountpoll") {
+  } else if (topic == "rebaseline") {
     Serial.println();
-    Serial.println("=== Mount Poll / Rates ===");
+    Serial.println("=== rebaseline ===");
+    Serial.println("  rebaseline");
+    Serial.println("      Discard the cached RA/Dec and baseline the next valid poll.");
+  } else if (topic == "rawmount") {
+    Serial.println();
+    Serial.println("=== rawmount ===");
+    Serial.println("  rawmount E|Z (uses configured poll_timeout)");
+    Serial.println("      Send only E or Z to the mount UART; no '?' handshake is sent.");
+    Serial.println("      The diagnostic reports stale input bytes and captures four response bytes.");
+  } else if (topic == "rawcycle") {
+    Serial.println();
+    Serial.println("=== rawcycle ===");
+    Serial.println("  rawcycle [minutes] [reads_per_goto]");
+    Serial.println("      Default is 20 minutes and one same-position Alt/Az GOTO every 10 valid Z reads.");
+    Serial.println("      Bypasses getaltaz and the normal GOTO wrapper; output is printed to the serial console.");
+  } else if (topic == "rates" || topic == "command_delay" || topic == "command_stream") {
+    Serial.println();
+    Serial.println("=== Mount Command Stream / Rates ===");
     Serial.println("  rates");
-    Serial.println("      Show all four nudge rates, mount poll interval, and client-poll throttle.");
-    Serial.println("  mountpoll | mountpoll <ms>");
-    Serial.println("      Get or set the active mount poll interval. 0 turns it off.");
+    Serial.println("      Show all four nudge rates, command delay, and client-poll throttle.");
+    Serial.println("  command_delay | command_delay <ms>");
+    Serial.println("      Get or set the delay after a completed mount command. 0 starts the next command immediately.");
+    Serial.println("  command_stream | command_stream on | command_stream off");
+    Serial.println("      Show or change the runtime serialized mount command stream.");
   } else if (topic == "nudge") {
     Serial.println();
     Serial.println("=== nudge ===");
@@ -4000,6 +4866,11 @@ void printHelpTopic(const String &topicRaw) {
     Serial.println("=== drain ===");
     Serial.println("  drain");
     Serial.println("      Drain and print pending bytes from the mount serial input.");
+  } else if (topic == "mounttrace" || topic == "trace") {
+    Serial.println();
+    Serial.println("=== mounttrace ===");
+    Serial.println("  mounttrace");
+    Serial.println("      Dump the timestamped RX/TX mount trace ring from the latest GOTO.");
   } else if (topic == "pos" || topic == "state" || topic == "current_state" || topic == "currentstate") {
     Serial.println();
     Serial.println("=== Current State Command ===");
@@ -4042,13 +4913,6 @@ void printHelpTopic(const String &topicRaw) {
     Serial.println("      Turn off log streaming to the Telnet terminal.");
     Serial.println("  telnetlog 1");
     Serial.println("      Turn on log streaming to the Telnet terminal.");
-  } else if (topic == "idlepoll") {
-    Serial.println();
-    Serial.println("=== idlepoll ===");
-    Serial.println("  idlepoll | poll idle");
-    Serial.println("      Show idle poll interval and effective poll interval.");
-    Serial.println("  idlepoll <ms> | poll idle <ms>");
-    Serial.println("      Set and save idle poll interval from 0 through 60000 ms.");
   } else if (topic == "setsta" || topic == "sta") {
     Serial.println();
     Serial.println("=== setsta ===");
@@ -4064,8 +4928,8 @@ void printHelpTopic(const String &topicRaw) {
     Serial.print("Unknown help topic: ");
     Serial.println(topicRaw);
     Serial.println("Grouped topics: mount, mode, wifi");
-    Serial.println("Specific topics: log, web, reboot, testinit, get, getaltaz, rates, mountpoll, nudge,");
-    Serial.println("                 idlepoll, drain, pos, health, tasks, gpio, telnet,");
+    Serial.println("Specific topics: log, web, reboot, testinit, get, getaltaz, rebaseline, rawmount, rawcycle, rates, command_delay, command_stream, nudge,");
+    Serial.println("                 drain, mounttrace, pos, health, tasks, gpio, telnet,");
     Serial.println("                 telnetlog, setsta, apdefault");
   }
 }
@@ -4084,9 +4948,8 @@ void printHelp() {
   Serial.println("  telnet | telnet status");
   Serial.println("  telnetlog");
   Serial.println("Mount:");
-  Serial.println("  testinit | get | getaltaz | rates | drain");
-  Serial.println("  mountpoll | mountpoll <ms>");
-  Serial.println("  idlepoll | idlepoll <ms> | poll idle <ms>");
+  Serial.println("  testinit | get | getaltaz | rebaseline | rawmount E|Z | rawcycle [minutes] [reads_per_goto] | rates | drain | mounttrace");
+  Serial.println("  command_delay | command_delay <ms> | command_stream [on|off]");
   Serial.println("  nudge az+ | nudge az- | nudge alt+ | nudge alt-");
   Serial.println("Mode:");
   Serial.println("  modebt | modebt_web");
@@ -4113,7 +4976,7 @@ void printConsoleStatus() {
   Serial.printf("WiFi mode: %s\n", wifiModeText.c_str());
   Serial.printf("WiFi radio active: %d\n", bridgeMode == BRIDGE_MODE_WIFI_FULL ? 1 : 0);
   Serial.printf("WiFi status: %s\n", lastWifiStatus.c_str());
-  Serial.printf("AP SSID: %s\n", apSsid.c_str());
+  Serial.printf("AP SSID: %s\n", runtimeApSsid().c_str());
   Serial.printf("AP IP: %s\n", WiFi.softAPIP().toString().c_str());
   Serial.printf("STA configured: %d\n", staConfigured ? 1 : 0);
   Serial.printf("STA SSID: %s\n", staSsid.c_str());
@@ -4122,13 +4985,13 @@ void printConsoleStatus() {
   Serial.printf("Last STA IP: %s\n", lastStaIp.c_str());
   Serial.printf("BT tiny web boot option: %s\n", btLiteBootWebEnabled ? "enabled" : "disabled / Telnet-only");
   Serial.printf("BT tiny web server runtime: %s\n", bluetoothTinyWebRuntimeEnabled() ? "enabled" : "disabled");
-  Serial.printf("Active poll interval: %lu ms\n", pollIntervalMs);
-  Serial.printf("Idle poll interval: %lu ms\n", idlePollIntervalMs);
-  Serial.printf("Effective poll interval: %lu ms (%s)\n",
-                effectiveMountPollIntervalMs(),
-                positionDemandActive() ? "active demand" : "idle");
+  Serial.printf("Command stream: %s\n", commandStreamEnabled ? "enabled" : "disabled");
+  Serial.printf("Command delay: %lu ms%s\n", pollIntervalMs, pollIntervalMs == 0 ? " (immediate)" : "");
+  Serial.printf("Poll timeout: %lu ms%s\n", pollTimeoutMs, pollTimeoutMs == 0 ? " (unlimited)" : "");
+  Serial.printf("GOTO timeout: %lu ms\n", gotoTimeoutMs);
   Serial.printf("WiFi runtime: %s\n", wifiRuntimeEnabled ? "enabled" : "disabled");
-  Serial.printf("Telnet console: port=%u password=%s client=%s auth=%s commands=%lu authFailures=%lu\n",
+  Serial.printf("Telnet console: enabled=%s port=%u password=%s client=%s auth=%s commands=%lu authFailures=%lu\n",
+                telnetEnabled ? "yes" : "no",
                 TELNET_PORT,
                 telnetMaskedPassword().c_str(),
                 (telnetClient && telnetClient.connected()) ? "connected" : "not connected",
@@ -4139,8 +5002,8 @@ void printConsoleStatus() {
   Serial.printf("GOTO queue: active=%s type=%s timeout=%lu ms effective=%lu ms accepted=%lu started=%lu timedOut=%lu replaced=%lu immediateAcks=%lu cachedPositionReplies=%lu\n",
                 hasQueuedGoto() ? "yes" : "no",
                 queuedGotoTypeName(queuedGotoType),
-                gotoQueueTimeoutMs,
-                effectiveGotoQueueTimeoutMs(),
+                gotoTimeoutMs,
+                effectiveGotoTimeoutMs(),
                 (unsigned long)gotoQueueAccepted,
                 (unsigned long)gotoQueueStarted,
                 (unsigned long)gotoQueueTimedOut,
@@ -4154,11 +5017,8 @@ void printConsoleStatus() {
                 (unsigned long)lx200GotoUiCompletedCount,
                 (unsigned long)lx200GotoUiStopRequests,
                 lx200GotoUiActive ? (unsigned long)(millis() - lx200GotoUiStartedMs) : 0UL);
-  Serial.printf("Mount poll active=%lu ms idle=%lu ms effective=%lu ms demand=%s lastPollAge=%lu ms schedulerLatency=%lu/%lu ms started=%lu deferredBusy=%lu missedDeadline=%lu\n",
+    Serial.printf("Command delay=%lu ms lastResponseAge=%lu ms schedulerLatency=%lu/%lu ms started=%lu deferred=%lu missedDeadline=%lu\n",
                 pollIntervalMs,
-                idlePollIntervalMs,
-                effectiveMountPollIntervalMs(),
-                positionDemandActive() ? "active" : "idle",
                 lastMountPollMs == 0 ? 0UL : (unsigned long)(millis() - lastMountPollMs),
                 lastPollSchedulerLatencyMs,
                 maxPollSchedulerLatencyMs,
@@ -4166,6 +5026,12 @@ void printConsoleStatus() {
                 mountPollsDeferredBusy,
                 mountPollsMissedDeadline);
   Serial.printf("Loop latency current/max=%lu/%lu ms\n", lastLoopLatencyMs, maxLoopLatencyMs);
+  Serial.printf("GOTO unexpected bytes total/0xFF=%lu/%lu cycles=%lu/%lu traceEntries=%u\n",
+                (unsigned long)gotoUnexpectedByteTotal,
+                (unsigned long)gotoUnexpectedFFTotal,
+                (unsigned long)gotoUnexpectedByteCycles,
+                (unsigned long)gotoUnexpectedFFCycles,
+                (unsigned)mountTraceEntryCount());
   Serial.printf("Free heap: %u bytes\n", ESP.getFreeHeap());
 #if defined(ESP32)
   Serial.printf("Min free heap: %u bytes\n", ESP.getMinFreeHeap());
@@ -4176,7 +5042,7 @@ void printConsoleStatus() {
 #else
   Serial.println("Bluetooth enabled: 0");
 #endif
-  Serial.printf("Mount fault: %d busy: %d\n", mountCommFault ? 1 : 0, mountBusy ? 1 : 0);
+  Serial.printf("Mount fault: %d GOTO busy: %d\n", mountCommFault ? 1 : 0, queuedGotoOrSlewActive() ? 1 : 0);
   Serial.println();
 }
 
@@ -4227,9 +5093,8 @@ void telnetPrintHelp(Print &out) {
   out.println("  telnetlog");
   out.println("  monitor [seconds|millisecondsms]");
   out.println("Mount:");
-  out.println("  testinit | get | getaltaz | rates | drain");
-  out.println("  mountpoll | mountpoll <ms>");
-  out.println("  idlepoll | idlepoll <ms> | poll idle <ms>");
+  out.println("  testinit | get | getaltaz | rebaseline | rates | drain");
+  out.println("  command_delay | command_delay <ms>");
   out.println("  nudge az+ | nudge az- | nudge alt+ | nudge alt-");
   out.println("Mode:");
   out.println("  modebt | modebt_web");
@@ -4259,26 +5124,26 @@ void telnetPrintStatus(Print &out) {
   out.printf("AP IP: %s\n", WiFi.softAPIP().toString().c_str());
   out.printf("STA SSID: %s\n", staSsid.c_str());
   out.printf("STA IP: %s\n", WiFi.localIP().toString().c_str());
+  out.printf("Telnet enabled: %s\n", telnetEnabled ? "yes" : "no");
   out.printf("Telnet port: %u\n", TELNET_PORT);
   out.printf("Telnet password: %s\n", telnetMaskedPassword().c_str());
   out.printf("Telnet authenticated: %s\n", telnetAuthenticated ? "yes" : "no");
   out.printf("Telnet live logs: %s lines=%lu\n", telnetLiveLogEnabled ? "enabled" : "disabled", (unsigned long)telnetLiveLogLines);
+  out.printf("Poll timeout: %lu ms%s\n", pollTimeoutMs, pollTimeoutMs == 0 ? " (unlimited)" : "");
+  out.printf("GOTO timeout: %lu ms\n", gotoTimeoutMs);
   out.printf("GOTO queue: active=%s type=%s timeout=%lu ms effective=%lu ms accepted=%lu started=%lu timedOut=%lu replaced=%lu immediateAcks=%lu cachedPositionReplies=%lu\n",
              hasQueuedGoto() ? "yes" : "no",
              queuedGotoTypeName(queuedGotoType),
-             gotoQueueTimeoutMs,
-             effectiveGotoQueueTimeoutMs(),
+             gotoTimeoutMs,
+             effectiveGotoTimeoutMs(),
              (unsigned long)gotoQueueAccepted,
              (unsigned long)gotoQueueStarted,
              (unsigned long)gotoQueueTimedOut,
              (unsigned long)gotoQueueReplaced,
              (unsigned long)gotoQueueImmediateAcks,
              (unsigned long)queuedGotoPositionCacheReplies);
-  out.printf("Mount poll active=%lu ms idle=%lu ms effective=%lu ms demand=%s lastPollAge=%lu ms schedulerLatency=%lu/%lu ms started=%lu deferredBusy=%lu missedDeadline=%lu\n",
+  out.printf("Command delay=%lu ms lastResponseAge=%lu ms schedulerLatency=%lu/%lu ms started=%lu deferred=%lu missedDeadline=%lu\n",
              pollIntervalMs,
-             idlePollIntervalMs,
-             effectiveMountPollIntervalMs(),
-             positionDemandActive() ? "active" : "idle",
              lastMountPollMs == 0 ? 0UL : (unsigned long)(millis() - lastMountPollMs),
              lastPollSchedulerLatencyMs,
              maxPollSchedulerLatencyMs,
@@ -4286,6 +5151,12 @@ void telnetPrintStatus(Print &out) {
              mountPollsDeferredBusy,
              mountPollsMissedDeadline);
   out.printf("Loop latency current/max=%lu/%lu ms\n", lastLoopLatencyMs, maxLoopLatencyMs);
+  out.printf("GOTO unexpected bytes total/0xFF=%lu/%lu cycles=%lu/%lu traceEntries=%u\n",
+             (unsigned long)gotoUnexpectedByteTotal,
+             (unsigned long)gotoUnexpectedFFTotal,
+             (unsigned long)gotoUnexpectedByteCycles,
+             (unsigned long)gotoUnexpectedFFCycles,
+             (unsigned)mountTraceEntryCount());
   out.printf("BT tiny web boot option: %s\n", btLiteBootWebEnabled ? "enabled" : "disabled / Telnet-only");
   out.printf("BT tiny web server runtime: %s\n", bluetoothTinyWebRuntimeEnabled() ? "enabled" : "disabled");
   out.printf("WiFi runtime: %s\n", wifiRuntimeEnabled ? "enabled" : "disabled");
@@ -4304,7 +5175,133 @@ void telnetPrintStatus(Print &out) {
 }
 
 void printTaskStatsHeader(Print &out) {
-  out.printf("%-16s%-14s%s\n", "Task", "Abs Time", "% Time");
+  out.printf("%-16s%-14s%-8s%s\n", "Task", "Abs Time", "% Time", "Core");
+}
+
+#if defined(ESP32)
+static void releaseTaskAffinitySnapshot() {
+  if (taskAffinityRows) free(taskAffinityRows);
+  taskAffinityRows = nullptr;
+  taskAffinityRowCount = 0;
+}
+
+static bool captureTaskAffinitySnapshot() {
+  releaseTaskAffinitySnapshot();
+  UBaseType_t taskCount = uxTaskGetNumberOfTasks();
+  if (taskCount == 0) return false;
+
+  taskAffinityRows = (TaskStatus_t*)malloc((size_t)taskCount * sizeof(TaskStatus_t));
+  if (!taskAffinityRows) return false;
+
+  uint32_t totalRunTime = 0;
+  taskAffinityRowCount = uxTaskGetSystemState(taskAffinityRows, taskCount, &totalRunTime);
+  if (taskAffinityRowCount == 0) {
+    releaseTaskAffinitySnapshot();
+    return false;
+  }
+  return true;
+}
+
+static void formatTaskAffinity(const char *taskName, char *out, size_t outSize) {
+  if (!out || outSize == 0) return;
+  out[0] = '\0';
+  if (!taskName || !*taskName || !taskAffinityRows) {
+    strncpy(out, "?", outSize - 1);
+    out[outSize - 1] = '\0';
+    return;
+  }
+
+  bool found = false;
+  for (UBaseType_t i = 0; i < taskAffinityRowCount; i++) {
+    if (strncmp(taskAffinityRows[i].pcTaskName, taskName, configMAX_TASK_NAME_LEN) != 0) continue;
+    char core[4] = "?";
+    if (taskAffinityRows[i].xCoreID == tskNO_AFFINITY) {
+      strncpy(core, "*", sizeof(core) - 1);
+    } else if (taskAffinityRows[i].xCoreID >= 0 && taskAffinityRows[i].xCoreID < 10) {
+      snprintf(core, sizeof(core), "%d", (int)taskAffinityRows[i].xCoreID);
+    }
+
+    if (found) strncat(out, "/", outSize - strlen(out) - 1);
+    strncat(out, core, outSize - strlen(out) - 1);
+    found = true;
+  }
+
+  if (!found) {
+    strncpy(out, "?", outSize - 1);
+    out[outSize - 1] = '\0';
+  }
+}
+#endif
+
+bool parseTaskStatsLine(const char *line, char *taskName, size_t taskNameSize, unsigned long &absTime, char *percentTime, size_t percentSize);
+
+String taskCoreLoadText() {
+#if defined(ESP32) && defined(configGENERATE_RUN_TIME_STATS) && (configGENERATE_RUN_TIME_STATS == 1) && defined(configUSE_STATS_FORMATTING_FUNCTIONS) && (configUSE_STATS_FORMATTING_FUNCTIONS == 1)
+  static char taskStats[2048];
+  memset(taskStats, 0, sizeof(taskStats));
+  vTaskGetRunTimeStats(taskStats);
+
+  unsigned long idle0 = 0;
+  unsigned long idle1 = 0;
+  bool foundIdle0 = false;
+  bool foundIdle1 = false;
+  char *line = taskStats;
+  while (line && *line) {
+    char *next = line;
+    while (*next && *next != '\n' && *next != '\r') next++;
+    char saved = *next;
+    *next = '\0';
+
+    char taskName[24] = "";
+    char percentTime[16] = "";
+    unsigned long absTime = 0;
+    if (parseTaskStatsLine(line, taskName, sizeof(taskName), absTime, percentTime, sizeof(percentTime))) {
+      if (strcmp(taskName, "IDLE0") == 0) {
+        idle0 = absTime;
+        foundIdle0 = true;
+      } else if (strcmp(taskName, "IDLE1") == 0) {
+        idle1 = absTime;
+        foundIdle1 = true;
+      }
+    }
+
+    if (!saved) break;
+    line = next + 1;
+    while (*line == '\n' || *line == '\r') line++;
+  }
+
+  unsigned long nowUs = micros();
+  if (foundIdle0 && foundIdle1 && taskCoreLoadLastWallUs != 0) {
+    unsigned long elapsedUs = nowUs - taskCoreLoadLastWallUs;
+    unsigned long idle0Delta = idle0 - taskCoreLoadLastIdle0;
+    unsigned long idle1Delta = idle1 - taskCoreLoadLastIdle1;
+    if (elapsedUs > 0) {
+      uint64_t idle0Pct = ((uint64_t)idle0Delta * 100ULL) / elapsedUs;
+      uint64_t idle1Pct = ((uint64_t)idle1Delta * 100ULL) / elapsedUs;
+      if (idle0Pct > 100) idle0Pct = 100;
+      if (idle1Pct > 100) idle1Pct = 100;
+      taskCore0BusyPct = 100 - (int)idle0Pct;
+      taskCore1BusyPct = 100 - (int)idle1Pct;
+    }
+  }
+
+  if (foundIdle0 && foundIdle1) {
+    taskCoreLoadLastIdle0 = idle0;
+    taskCoreLoadLastIdle1 = idle1;
+    taskCoreLoadLastWallUs = nowUs;
+  }
+
+  if (taskCore0BusyPct < 0 || taskCore1BusyPct < 0) {
+    return "Core load interval: warming up";
+  }
+
+  unsigned int imbalance = (unsigned int)abs(taskCore0BusyPct - taskCore1BusyPct);
+  return String("Core load interval: core0 busy ") + String(taskCore0BusyPct) +
+         "% / core1 busy " + String(taskCore1BusyPct) +
+         "% / imbalance " + String(imbalance) + " points";
+#else
+  return "Core load interval unavailable";
+#endif
 }
 
 bool parseTaskStatsLine(const char *line, char *taskName, size_t taskNameSize, unsigned long &absTime, char *percentTime, size_t percentSize) {
@@ -4385,6 +5382,8 @@ String taskStatsSectionText(bool basicMode) {
     while (*line == '\n' || *line == '\r') line++;
   }
   if (!printedAny) s += basicMode ? "loopTask/IDLE0/IDLE1 unavailable\n" : "No task rows available\n";
+  s += taskCoreLoadText();
+  s += "\n";
 #else
   s += "FreeRTOS runtime stats are not enabled in this build.\n";
 #endif
@@ -4396,7 +5395,11 @@ void printTaskStatsLine(Print &out, const char *line) {
   unsigned long absTime = 0;
   char percentTime[16] = "";
   if (parseTaskStatsLine(line, taskName, sizeof(taskName), absTime, percentTime, sizeof(percentTime))) {
-    out.printf("%-16s%-14lu%s\n", taskName, absTime, percentTime);
+    char affinity[12] = "?";
+#if defined(ESP32)
+    formatTaskAffinity(taskName, affinity, sizeof(affinity));
+#endif
+    out.printf("%-16s%-14lu%-8s%s\n", taskName, absTime, percentTime, affinity);
   } else if (line && *line) {
     out.println(line);
   }
@@ -4546,8 +5549,11 @@ void printTaskRuntimeStats(Print &out) {
   memset(taskStats, 0, sizeof(taskStats));
   vTaskGetRunTimeStats(taskStats);
   out.println("=== FreeRTOS Runtime Stats ===");
-  out.println("Task runtime percentages are cumulative since boot.");
+  out.println("Task runtime percentages are cumulative since boot; core load is interval-based.");
+  out.println(taskCoreLoadText());
+  captureTaskAffinitySnapshot();
   printFormattedTaskRuntimeStats(out, taskStats);
+  releaseTaskAffinitySnapshot();
   out.println("=== End Runtime Stats ===");
 #else
   out.println("FreeRTOS runtime stats are not enabled in this build.");
@@ -4610,16 +5616,391 @@ void printCommandConfirmPrompt(Print &out, const String &line, const String &des
   out.println("'? y/n");
 }
 
-void printMountPollValue(Print &out) {
-  out.printf("mountpoll=%lu ms%s\n", pollIntervalMs, pollIntervalMs == 0 ? " (off)" : "");
+void printCommandDelayValue(Print &out) {
+  out.printf("command_delay=%lu ms%s\n", pollIntervalMs, pollIntervalMs == 0 ? " (off)" : "");
 }
 
-bool setMountPollValue(long valueMs) {
+void printPollTimeoutValue(Print &out) {
+  out.printf("poll_timeout=%lu ms%s\n", pollTimeoutMs, pollTimeoutMs == 0 ? " (unlimited)" : "");
+}
+
+bool setPollTimeoutValue(long valueMs) {
+  if (valueMs < 0) valueMs = 0;
+  if (valueMs > 600000L) valueMs = 600000L;
+  pollTimeoutMs = sanitizePollTimeoutMs((unsigned long)valueMs);
+  resetMountPollScheduler();
+  resetMountPollFailures();
+  return savePersistentSettings();
+}
+
+void printGotoTimeoutValue(Print &out) {
+  out.printf("goto_timeout=%lu ms\n", gotoTimeoutMs);
+}
+
+bool setGotoTimeoutValue(long valueMs) {
+  if (valueMs < 1000L) valueMs = 1000L;
+  if (valueMs > 600000L) valueMs = 600000L;
+  gotoTimeoutMs = sanitizeGotoTimeoutMs((unsigned long)valueMs);
+  return savePersistentSettings();
+}
+
+enum RawMountQueryPhase : uint8_t {
+  RAW_MOUNT_IDLE = 0,
+  RAW_MOUNT_WAIT_OWNERSHIP,
+  RAW_MOUNT_SEND_HANDSHAKE,
+  RAW_MOUNT_WAIT_HANDSHAKE,
+  RAW_MOUNT_SEND_COMMAND,
+  RAW_MOUNT_WAIT_PAYLOAD
+};
+
+static RawMountQueryPhase rawMountQueryPhase = RAW_MOUNT_IDLE;
+static bool rawMountQueryActive = false;
+static bool rawMountQueryOwnsMount = false;
+static bool rawMountQueryUseHandshake = false;
+static uint8_t rawMountQueryCommand = 0;
+static uint8_t rawMountQueryPayload[4] = {0, 0, 0, 0};
+static uint8_t rawMountQueryPayloadBytes = 0;
+static unsigned long rawMountQueryStartedMs = 0;
+static unsigned long rawMountQueryDeadlineMs = 0;
+static unsigned long rawMountQueryNextActionMs = 0;
+static uint32_t rawMountQueryCompletionSeq = 0;
+static bool rawMountQueryLastSuccess = false;
+
+enum RawCyclePhase : uint8_t {
+  RAW_CYCLE_IDLE = 0,
+  RAW_CYCLE_NEED_READ,
+  RAW_CYCLE_WAIT_READ,
+  RAW_CYCLE_WAIT_GOTO,
+  RAW_CYCLE_PAUSE
+};
+
+static RawCyclePhase rawCyclePhase = RAW_CYCLE_IDLE;
+static bool rawCycleActive = false;
+static unsigned long rawCycleStartedMs = 0;
+static unsigned long rawCycleDurationMs = 0;
+static unsigned long rawCycleNextActionMs = 0;
+static unsigned long rawCycleReadCount = 0;
+static unsigned long rawCycleValidReadCount = 0;
+static unsigned long rawCycleReadFailureCount = 0;
+static unsigned long rawCycleGotoCount = 0;
+static unsigned long rawCycleGotoSuccessCount = 0;
+static unsigned long rawCycleGotoFailureCount = 0;
+static int rawCycleReadsPerGoto = 10;
+static uint32_t rawCycleWaitingForQuerySeq = 0;
+static unsigned long rawCycleGotoStartedMs = 0;
+static unsigned long rawCycleFaultMsBeforeGoto = 0;
+static double rawCyclePendingAltDeg = 0.0;
+static double rawCyclePendingAzDeg = 0.0;
+
+static bool rawMountQueryDue(unsigned long nowMs, unsigned long dueMs) {
+  return (long)(nowMs - dueMs) >= 0;
+}
+
+static bool rawMountQueryExpired(unsigned long nowMs) {
+  return rawMountQueryDeadlineMs != 0 &&
+         (long)(nowMs - rawMountQueryDeadlineMs) >= 0;
+}
+
+static void finishRawMountQuery(bool success) {
+  unsigned long elapsedMs = millis() - rawMountQueryStartedMs;
+  rawMountQueryLastSuccess = success;
+  rawMountQueryCompletionSeq++;
+  if (success) {
+    Serial.printf("rawmount direct result=4_bytes elapsed=%lu data=%02X %02X %02X %02X\n",
+                  elapsedMs,
+                  rawMountQueryPayload[0], rawMountQueryPayload[1],
+                  rawMountQueryPayload[2], rawMountQueryPayload[3]);
+  } else {
+    Serial.printf("rawmount direct result=TIMEOUT got=%u/4 elapsed=%lu\n",
+                  (unsigned)rawMountQueryPayloadBytes, elapsedMs);
+    markMountFault("rawmount poll timeout");
+  }
+  if (rawMountQueryOwnsMount) endMountCommand("raw mount query");
+  rawMountQueryOwnsMount = false;
+  rawMountQueryActive = false;
+  rawMountQueryPhase = RAW_MOUNT_IDLE;
+  rawMountQueryDeadlineMs = 0;
+  rawMountQueryNextActionMs = 0;
+}
+
+static bool queueRawMountQueryInternal(uint8_t command, bool useHandshake) {
+  if (rawMountQueryActive) return false;
+  rawMountQueryCommand = command;
+  rawMountQueryUseHandshake = useHandshake;
+  rawMountQueryPayloadBytes = 0;
+  rawMountQueryStartedMs = millis();
+  rawMountQueryDeadlineMs = 0;
+  rawMountQueryNextActionMs = 0;
+  rawMountQueryPhase = RAW_MOUNT_WAIT_OWNERSHIP;
+  rawMountQueryActive = true;
+  return true;
+}
+
+static void serviceRawMountQuery() {
+  if (!rawMountQueryActive) return;
+
+  unsigned long nowMs = millis();
+  if (rawMountQueryPhase != RAW_MOUNT_WAIT_OWNERSHIP && rawMountQueryExpired(nowMs)) {
+    finishRawMountQuery(false);
+    return;
+  }
+
+  if (rawMountQueryPhase == RAW_MOUNT_WAIT_OWNERSHIP) {
+    if (mountBusy || mountCommandPathBusy()) return;
+    if (!beginMountCommand("raw mount query")) return;
+    rawMountQueryOwnsMount = true;
+    rawMountQueryStartedMs = nowMs;
+    rawMountQueryDeadlineMs = pollTimeoutMs == 0 ? 0 : nowMs + pollTimeoutMs;
+    rawMountQueryNextActionMs = nowMs + COOLDOWN_MS;
+    rawMountQueryPhase = rawMountQueryUseHandshake
+                           ? RAW_MOUNT_SEND_HANDSHAKE
+                           : RAW_MOUNT_SEND_COMMAND;
+    return;
+  }
+
+  if (rawMountQueryPhase == RAW_MOUNT_SEND_HANDSHAKE) {
+    if (!rawMountQueryDue(nowMs, rawMountQueryNextActionMs)) return;
+    uint8_t drained = 0;
+    while (mountRawAvailable() && drained++ < 16) {
+      uint8_t stale = (uint8_t)mountReadRawByte();
+      Serial.printf("rawmount stale RX 0x%02X '%c'\n", stale, isPrintableByte(stale) ? stale : '.');
+    }
+    mountWriteByte('?');
+    rawMountQueryNextActionMs = nowMs + AFTER_HANDSHAKE_TX_DELAY_MS;
+    rawMountQueryPhase = RAW_MOUNT_WAIT_HANDSHAKE;
+    return;
+  }
+
+  if (rawMountQueryPhase == RAW_MOUNT_WAIT_HANDSHAKE) {
+    if (!rawMountQueryDue(nowMs, rawMountQueryNextActionMs)) return;
+    uint8_t consumed = 0;
+    while (mountRawAvailable() && consumed++ < 16) {
+      uint8_t b = (uint8_t)mountReadRawByte();
+      printRxByte(b);
+      markMountResponse();
+      if (b == '#') {
+        rawMountQueryNextActionMs = millis() + COOLDOWN_MS;
+        rawMountQueryPhase = RAW_MOUNT_SEND_COMMAND;
+        return;
+      }
+    }
+    return;
+  }
+
+  if (rawMountQueryPhase == RAW_MOUNT_SEND_COMMAND) {
+    if (!rawMountQueryDue(nowMs, rawMountQueryNextActionMs)) return;
+    // Drain only bytes that already exist; never wait for a stale-byte burst.
+    uint8_t drained = 0;
+    while (mountRawAvailable() && drained++ < 16) {
+      uint8_t stale = (uint8_t)mountReadRawByte();
+      Serial.printf("rawmount stale RX 0x%02X '%c'\n", stale, isPrintableByte(stale) ? stale : '.');
+    }
+    Serial.printf("rawmount scheduled start command=%c expected=4 timeout=%lu\n",
+                  rawMountQueryCommand, pollTimeoutMs);
+    Serial.printf("rawmount scheduled TX 0x%02X '%c'\n", rawMountQueryCommand, rawMountQueryCommand);
+    mountWriteByte(rawMountQueryCommand);
+    rawMountQueryNextActionMs = nowMs + AFTER_COMMAND_TX_DELAY_MS;
+    rawMountQueryPhase = RAW_MOUNT_WAIT_PAYLOAD;
+    return;
+  }
+
+  if (rawMountQueryPhase == RAW_MOUNT_WAIT_PAYLOAD &&
+      rawMountQueryDue(nowMs, rawMountQueryNextActionMs)) {
+    uint8_t consumed = 0;
+    while (mountRawAvailable() && rawMountQueryPayloadBytes < sizeof(rawMountQueryPayload) && consumed++ < 16) {
+      int value = mountReadRawByte();
+      if (value < 0) continue;
+      rawMountQueryPayload[rawMountQueryPayloadBytes++] = (uint8_t)value;
+      Serial.printf("rawmount scheduled RX[%u] 0x%02X '%c' elapsed=%lu\n",
+                    (unsigned)rawMountQueryPayloadBytes - 1,
+                    rawMountQueryPayload[rawMountQueryPayloadBytes - 1],
+                    isPrintableByte(rawMountQueryPayload[rawMountQueryPayloadBytes - 1])
+                      ? rawMountQueryPayload[rawMountQueryPayloadBytes - 1] : '.',
+                    millis() - rawMountQueryStartedMs);
+      markMountResponse();
+    }
+    if (rawMountQueryPayloadBytes == sizeof(rawMountQueryPayload)) finishRawMountQuery(true);
+  }
+}
+
+void runRawMountQuery(const String &line) {
+  String args = line.substring(8);
+  args.trim();
+
+  int split = args.indexOf(' ');
+  String commandText = split < 0 ? args : args.substring(0, split);
+  commandText.trim();
+  commandText.toUpperCase();
+
+  if (commandText != "E" && commandText != "Z") {
+    Serial.println("Usage: rawmount E|Z");
+    Serial.println("  Sends only E or Z; no '?' handshake is sent.");
+    Serial.println("  E and Z responses are four raw bytes.");
+    Serial.println("  Uses the configured poll_timeout; 0 means wait indefinitely.");
+    return;
+  }
+
+  if (split >= 0) {
+    Serial.println("rawmount uses the configured poll_timeout; per-command timeouts are not supported");
+    return;
+  }
+
+  if (rawMountQueryActive || mountCommandPathBusy()) {
+    Serial.println("rawmount rejected: another mount command is active");
+    return;
+  }
+
+  queueRawMountQueryInternal((uint8_t)commandText[0], false);
+  Serial.printf("rawmount queued command=%c; poll_timeout=%lu%s\n",
+                rawMountQueryCommand,
+                pollTimeoutMs,
+                pollTimeoutMs == 0 ? " (unlimited, without blocking the loop)" : "");
+}
+
+void runRawCycleTest(const String &line) {
+  String args = line.substring(8);
+  args.trim();
+
+  unsigned long durationMs = 20UL * 60UL * 1000UL;
+  int readsPerGoto = 10;
+  int split = args.indexOf(' ');
+  if (args.length() > 0) {
+    String durationText = split < 0 ? args : args.substring(0, split);
+    long durationMinutes = durationText.toInt();
+    if (durationMinutes > 0 && durationMinutes <= 120) durationMs = (unsigned long)durationMinutes * 60000UL;
+  }
+  if (split >= 0) {
+    String countText = args.substring(split + 1);
+    countText.trim();
+    long parsed = countText.toInt();
+    if (parsed >= 1 && parsed <= 100) readsPerGoto = (int)parsed;
+  }
+
+  if (rawCycleActive || mountCommandPathBusy()) {
+    Serial.println("rawcycle rejected: another mount command is active");
+    return;
+  }
+
+  rawCycleStartedMs = millis();
+  rawCycleDurationMs = durationMs;
+  rawCycleReadsPerGoto = readsPerGoto;
+  rawCycleNextActionMs = 0;
+  rawCycleReadCount = 0;
+  rawCycleValidReadCount = 0;
+  rawCycleReadFailureCount = 0;
+  rawCycleGotoCount = 0;
+  rawCycleGotoSuccessCount = 0;
+  rawCycleGotoFailureCount = 0;
+  rawCycleWaitingForQuerySeq = 0;
+  rawCyclePhase = RAW_CYCLE_NEED_READ;
+  rawCycleActive = true;
+  Serial.printf("rawcycle scheduled duration_ms=%lu reads_per_goto=%d path=nonblocking handshake+Z/queued-A\n",
+                durationMs, readsPerGoto);
+}
+
+static void finishRawCycleTest() {
+  Serial.printf("rawcycle summary duration_ms=%lu reads=%lu valid=%lu read_failures=%lu gotos=%lu goto_ok=%lu goto_failed=%lu\n",
+                millis() - rawCycleStartedMs,
+                rawCycleReadCount,
+                rawCycleValidReadCount,
+                rawCycleReadFailureCount,
+                rawCycleGotoCount,
+                rawCycleGotoSuccessCount,
+                rawCycleGotoFailureCount);
+  rawCycleActive = false;
+  rawCyclePhase = RAW_CYCLE_IDLE;
+  rawCycleNextActionMs = 0;
+  rawCycleWaitingForQuerySeq = 0;
+}
+
+static void serviceRawCycleTest() {
+  if (!rawCycleActive) return;
+
+  unsigned long nowMs = millis();
+  if (rawCyclePhase == RAW_CYCLE_NEED_READ) {
+    if (nowMs - rawCycleStartedMs >= rawCycleDurationMs) {
+      if (!rawMountQueryActive && !queuedGotoOrSlewActive() && !mountBusy) finishRawCycleTest();
+      return;
+    }
+    if (rawMountQueryActive || mountCommandPathBusy()) return;
+    if (queueRawMountQueryInternal((uint8_t)'Z', true)) {
+      rawCycleWaitingForQuerySeq = rawMountQueryCompletionSeq + 1;
+      rawCyclePhase = RAW_CYCLE_WAIT_READ;
+    }
+    return;
+  }
+
+  if (rawCyclePhase == RAW_CYCLE_WAIT_READ) {
+    if (rawMountQueryCompletionSeq < rawCycleWaitingForQuerySeq) return;
+
+    rawCycleReadCount++;
+    if (!rawMountQueryLastSuccess || rawMountQueryPayloadBytes != 4) {
+      rawCycleReadFailureCount++;
+      Serial.printf("rawcycle read=%lu valid=0 ok=0\n", rawCycleReadCount);
+      rawCycleNextActionMs = nowMs + pollIntervalMs;
+      rawCyclePhase = RAW_CYCLE_PAUSE;
+      return;
+    }
+
+    int16_t azn = (int16_t)(((uint16_t)rawMountQueryPayload[0] << 8) | rawMountQueryPayload[1]);
+    int16_t altn = (int16_t)(((uint16_t)rawMountQueryPayload[2] << 8) | rawMountQueryPayload[3]);
+    double az = numberToAngle(azn);
+    double alt = numberToAngle(altn);
+    if (az < 0.0) az += 360.0;
+    az = normalizeAz(az);
+    rawCyclePendingAltDeg = alt;
+    rawCyclePendingAzDeg = az;
+    rawCycleValidReadCount++;
+    Serial.printf("rawcycle read=%lu valid=1 alt=%.6f az=%.6f\n",
+                  rawCycleReadCount,
+                  rawCycleValidReadCount,
+                  alt,
+                  az);
+
+    if (rawCycleValidReadCount % (unsigned long)rawCycleReadsPerGoto == 0 &&
+        nowMs - rawCycleStartedMs < rawCycleDurationMs) {
+      rawCycleGotoCount++;
+      rawCycleGotoStartedMs = nowMs;
+      rawCycleFaultMsBeforeGoto = lastMountFaultMs;
+      queueAsyncAltAzSlew(alt, az, false);
+      rawCyclePhase = RAW_CYCLE_WAIT_GOTO;
+    } else {
+      rawCyclePhase = RAW_CYCLE_NEED_READ;
+    }
+    return;
+  }
+
+  if (rawCyclePhase == RAW_CYCLE_WAIT_GOTO) {
+    if (queuedGotoOrSlewActive() || mountBusy) return;
+    bool gotoOk = lastGotoCommandAccepted && lastMountFaultMs == rawCycleFaultMsBeforeGoto;
+    if (gotoOk) rawCycleGotoSuccessCount++;
+    else rawCycleGotoFailureCount++;
+    Serial.printf("rawcycle goto=%lu source_read=%lu alt=%.6f az=%.6f ok=%d\n",
+                  rawCycleGotoCount,
+                  rawCycleReadCount,
+                  rawCyclePendingAltDeg,
+                  rawCyclePendingAzDeg,
+                  gotoOk ? 1 : 0);
+    rawCyclePhase = RAW_CYCLE_NEED_READ;
+    return;
+  }
+
+  if (rawCyclePhase == RAW_CYCLE_PAUSE && rawMountQueryDue(nowMs, rawCycleNextActionMs)) {
+    rawCyclePhase = RAW_CYCLE_NEED_READ;
+  }
+}
+
+bool setCommandDelayValue(long valueMs) {
   if (valueMs < 0) valueMs = 0;
   if (valueMs > 60000) valueMs = 60000;
   pollIntervalMs = (unsigned long)valueMs;
   resetMountPollScheduler();
   return savePersistentSettings();
+}
+
+void printCommandStreamValue(Print &out) {
+  out.printf("command_stream=%s (runtime only)\n", commandStreamEnabled ? "on" : "off");
+  out.printf("command_delay=%lu ms%s\n", pollIntervalMs, pollIntervalMs == 0 ? " (immediate)" : "");
 }
 
 String formatAgeSeconds(unsigned long timestampMs) {
@@ -4690,7 +6071,7 @@ void telnetDrawMonitor(Print &out) {
 #endif
   bool skyWifiConnected = lx200Client && lx200Client.connected();
   bool stelConnected = stellariumClient && stellariumClient.connected();
-  const char* mountStateShort = mountCommFault ? "Fault" : ((mountBusy || asyncSlewRunning || asyncSlewPending) ? "Busy" : (lastMountResponseMs > 0 ? "Connected" : "Unknown"));
+  const char* mountStateShort = mountCommFault ? "Fault" : (queuedGotoOrSlewActive() ? "Busy" : (lastMountResponseMs > 0 ? "Connected" : "Unknown"));
 
   out.print("\x1B[H");
   out.printf("%-20s %-10s %-8s %-12s %-8s %-8s\n",
@@ -4711,13 +6092,12 @@ void telnetDrawMonitor(Print &out) {
              mountPollsStarted,
              mountPollsSucceeded);
   out.println();
-  out.printf("%-12s %-12s %-12s %-12s %-12s\n", "ALT", "AZ", "MOUNTPOLL", "IDLEPOLL", "CURRENT POLL");
-  out.printf("%-12.6f %-12.6f %-12s %-12s %-12s\n",
+  out.printf("%-12s %-12s %-12s %-12s\n", "ALT", "AZ", "COMMAND", "STREAM");
+  out.printf("%-12.6f %-12.6f %-12s %-12s\n",
              mountCurrentAlt_deg,
              mountCurrentAz_deg,
              (String(pollIntervalMs) + " ms").c_str(),
-             (String(idlePollIntervalMs) + " ms").c_str(),
-             (String(effectiveMountPollIntervalMs()) + " ms").c_str());
+             commandStreamEnabled ? "enabled" : "disabled");
   out.println();
   out.printf("%-24s %-24s %-20s\n", "POLLS STARTED", "POLLS MISSED", "LOGS");
   out.printf("%-24lu %-24lu %-20s\n",
@@ -4793,10 +6173,13 @@ void telnetDrawTasks(Print &out) {
   vTaskGetRunTimeStats(taskStats);
   updateTelnetTasksCpuLoad(taskStats);
   printTasksBanner(out);
-  out.println("q / Enter / Ctrl-C exits. Runtime percentages are cumulative since boot.");
+  out.println("q / Enter / Ctrl-C exits. Runtime percentages are cumulative since boot; core load is interval-based.");
   out.println("----------------------------------------------------------------------------");
   out.println(taskCpuLoadText());
+  out.println(taskCoreLoadText());
+  captureTaskAffinitySnapshot();
   printFormattedTaskRuntimeStats(out, taskStats);
+  releaseTaskAffinitySnapshot();
 #else
   printTasksBanner(out);
   out.println("q / Enter / Ctrl-C exits. Runtime percentages are cumulative since boot.");
@@ -4852,14 +6235,21 @@ void telnetRunCommand(String line, Print &out) {
     topic.toLowerCase();
 
     if (topic == "mount" || topic == "scope" || topic == "nexstar") {
-      out.println("Mount and polling commands:");
+      out.println("Mount command-stream commands:");
       out.println("  testinit                    Test '?' handshake and E payload read.");
       out.println("  get                         Query current RA/Dec.");
       out.println("  getaltaz                    Query current Alt/Az.");
+      out.println("  rebaseline                  Discard the cached RA/Dec and baseline the next valid poll.");
       out.println("  pos | current_state | state Show cached coordinates and bridge state.");
-      out.println("  rates                       Show nudge rates, poll interval, throttle.");
-      out.println("  mountpoll                   Get active mount poll interval.");
-      out.println("  mountpoll <ms>              Set active mount poll interval. 0 turns it off.");
+      out.println("  mounttrace                  Dump the timestamped RX/TX GOTO trace ring.");
+      out.println("  rates                       Show nudge rates, command delay, throttle.");
+      out.println("  command_delay               Get the post-response command delay.");
+      out.println("  command_delay <ms>          Set the post-response command delay. 0 means immediate.");
+      out.println("  poll_timeout                Get the complete poll transaction timeout.");
+      out.println("  poll_timeout <ms>           Set poll timeout; 0 means wait indefinitely.");
+      out.println("  goto_timeout                Get the GOTO completion timeout.");
+      out.println("  goto_timeout <ms>           Set the GOTO timeout (1000..600000 ms).");
+      out.println("  command_stream [on|off]     Show or change the runtime command stream.");
       out.println("  nudge az+ | az- | alt+ | alt-");
       out.println("                              Perform one relative nudge at rate slot 2.");
       out.println("  drain                       Drain pending mount serial bytes.");
@@ -4902,15 +6292,22 @@ void telnetRunCommand(String line, Print &out) {
       out.println("get"); out.println("  Query the mount and print current RA/Dec.");
     } else if (topic == "getaltaz") {
       out.println("getaltaz"); out.println("  Query the mount and print current Alt/Az.");
-    } else if (topic == "rates" || topic == "poll" || topic == "mountpoll") {
-      out.println("rates"); out.println("  Show nudge rates, poll interval, and client throttle.");
-      out.println("mountpoll | mountpoll <ms>");
-      out.println("  Get or set the active mount poll interval. 0 turns it off.");
+    } else if (topic == "rebaseline") {
+      out.println("rebaseline"); out.println("  Discard the cached RA/Dec and baseline the next valid poll.");
+    } else if (topic == "rates" || topic == "command_delay" || topic == "command_stream") {
+      out.println("rates"); out.println("  Show nudge rates, command delay, stream state, and client throttle.");
+      out.println("poll_timeout / goto_timeout"); out.println("  Show or set the two mount transaction timeouts. poll_timeout 0 is unlimited.");
+      out.println("command_delay | command_delay <ms>");
+      out.println("  Get or set the delay after a completed mount command. 0 starts the next command immediately.");
+      out.println("command_stream | command_stream on | command_stream off");
+      out.println("  Show or change the runtime serialized mount command stream.");
     } else if (topic == "nudge") {
       out.println("nudge az+ | nudge az- | nudge alt+ | nudge alt-");
       out.println("  Perform one relative nudge using rate slot 2.");
     } else if (topic == "drain") {
       out.println("drain"); out.println("  Drain and print pending mount serial bytes.");
+    } else if (topic == "mounttrace" || topic == "trace") {
+      out.println("mounttrace"); out.println("  Dump the timestamped RX/TX mount trace ring from the latest GOTO.");
     } else if (topic == "pos" || topic == "state" || topic == "current_state" || topic == "currentstate") {
       out.println("current_state | currentstate | state | pos");
       out.println("  Show cached coordinates and current bridge state.");
@@ -4945,11 +6342,6 @@ void telnetRunCommand(String line, Print &out) {
       out.println("  Turn off log streaming to the Telnet terminal.");
       out.println("telnetlog 1");
       out.println("  Turn on log streaming to the Telnet terminal.");
-    } else if (topic == "idlepoll") {
-      out.println("idlepoll | poll idle");
-      out.println("  Show idle poll interval and effective poll interval.");
-      out.println("idlepoll <ms> | poll idle <ms>");
-      out.println("  Set and save idle poll interval from 0 to 60000 ms.");
     } else if (topic == "setsta" || topic == "sta") {
       out.println("setsta <ssid> <password>");
       out.println("  Save STA credentials and connect. Spaces are unsupported.");
@@ -4959,8 +6351,8 @@ void telnetRunCommand(String line, Print &out) {
     } else {
       out.print("Unknown help topic: "); out.println(topic);
       out.println("Grouped topics: mount, mode, wifi");
-      out.println("Specific topics: log, web, reboot, testinit, get, getaltaz, rates,");
-      out.println("mountpoll, nudge, idlepoll, drain, pos, health, tasks, gpio, telnet,");
+      out.println("Specific topics: log, web, reboot, testinit, get, getaltaz, rebaseline, rates, command_stream,");
+      out.println("command_delay, nudge, drain, mounttrace, pos, health, tasks, gpio, telnet,");
       out.println("telnetlog, setsta, apdefault");
     }
   }
@@ -4976,6 +6368,9 @@ void telnetRunCommand(String line, Print &out) {
     out.println("=== Current State ===");
     out.print(currentStateText());
     out.println("=== End Current State ===");
+  }
+  else if (cmd == "mounttrace" || cmd == "trace") {
+    mountTraceDump(out);
   }
   else if (cmd == "system_health" || cmd == "systemhealth" || cmd == "health") {
     out.println();
@@ -5001,7 +6396,8 @@ void telnetRunCommand(String line, Print &out) {
     out.println("Telnet live logs enabled.");
   }
   else if (cmd == "telnet" || cmd == "telnet status") {
-    out.printf("Telnet console: port=%u password=%s client=%s auth=%s commands=%lu authFailures=%lu liveLogs=%s liveLogLines=%lu\n",
+    out.printf("Telnet console: enabled=%s port=%u password=%s client=%s auth=%s commands=%lu authFailures=%lu liveLogs=%s liveLogLines=%lu\n",
+               telnetEnabled ? "yes" : "no",
                TELNET_PORT,
                telnetMaskedPassword().c_str(),
                (telnetClient && telnetClient.connected()) ? "connected" : "not connected",
@@ -5042,7 +6438,6 @@ void telnetRunCommand(String line, Print &out) {
     out.println("WARNING: wifi off will shut down WiFi and disconnect this Telnet session.");
     out.println("Use USB serial or reboot to restore WiFi if needed.");
     LOG_WIFI_I("Explicit WiFi runtime off accepted: telnet");
-    delay(150);
     runtimeWifiOff();
   }
   else if (cmd == "wifi on") {
@@ -5055,7 +6450,6 @@ void telnetRunCommand(String line, Print &out) {
       out.println("WARNING: wifi toggle will turn WiFi off and disconnect this Telnet session.");
       out.println("Use USB serial or reboot to restore WiFi if needed.");
       LOG_WIFI_I("Explicit WiFi runtime off accepted: telnet toggle");
-      delay(150);
       runtimeWifiOff();
     } else {
       LOG_WIFI_I("Explicit WiFi runtime on accepted: telnet toggle");
@@ -5084,49 +6478,67 @@ void telnetRunCommand(String line, Print &out) {
     out.printf("Log level applied: %d (%s), mask=0x%04X\n", LOG_LEVEL, logLevelName(LOG_LEVEL), LOG_SUBSYSTEM_MASK);
   }
   else if (cmd == "testinit") {
-    bool ok = testInit();
-    out.printf("testinit result: %s\n", ok ? "OK" : "FAILED");
+    requestMountPositionRead(false, "telnet testinit");
+    out.println("testinit queued as a serialized background E read.");
   }
   else if (cmd == "get") {
-    double ra = 0.0, dec = 0.0;
-    bool ok = getRaDec(ra, dec, true);
-    out.printf("get result: %s RA=%.6f DEC=%.6f\n", ok ? "OK" : "FAILED", ra, dec);
+    requestMountPositionRead(false, "telnet get");
+    out.println("get queued as a serialized background E read.");
   }
   else if (cmd == "getaltaz") {
-    double alt = 0.0, az = 0.0;
-    bool ok = getAltAz(alt, az, true);
-    out.printf("getaltaz result: %s ALT=%.6f AZ=%.6f\n", ok ? "OK" : "FAILED", alt, az);
+    requestMountPositionRead(false, "telnet getaltaz");
+    out.println("getaltaz queued as a serialized background E read.");
+  }
+  else if (cmd == "rebaseline") {
+    out.println(rebaselineMountPosition()
+                  ? "Mount position cache cleared; next valid response will establish the baseline."
+                  : "Mount re-baseline rejected while the mount is busy.");
   }
   else if (cmd == "rates") {
-    out.printf("Nudge rates: %.3f %.3f %.3f %.3f poll=%lu idlePoll=%lu effectivePoll=%lu demand=%s throttle=%lu\n",
+    out.printf("Nudge rates: %.3f %.3f %.3f %.3f commandDelay=%lu stream=%s throttle=%lu\n",
                nudgeRateDeg[0], nudgeRateDeg[1], nudgeRateDeg[2], nudgeRateDeg[3],
-               pollIntervalMs, idlePollIntervalMs, effectiveMountPollIntervalMs(),
-               positionDemandActive() ? "active" : "idle", minClientPollIntervalMs);
+               pollIntervalMs, commandStreamEnabled ? "on" : "off", minClientPollIntervalMs);
   }
-  else if (cmd == "mountpoll") {
-    printMountPollValue(out);
+  else if (cmd == "command_delay") {
+    printCommandDelayValue(out);
   }
-  else if (cmd.startsWith("mountpoll ")) {
-    long p = line.substring(10).toInt();
-    bool ok = setMountPollValue(p);
-    out.printf("mountpoll set to %lu ms%s\n", pollIntervalMs, ok ? "" : " (save failed)");
+  else if (cmd.startsWith("command_delay ")) {
+    long p = line.substring(14).toInt();
+    bool ok = setCommandDelayValue(p);
+    out.printf("command_delay set to %lu ms%s\n", pollIntervalMs, ok ? "" : " (save failed)");
+  }
+  else if (cmd == "poll_timeout") {
+    printPollTimeoutValue(out);
+  }
+  else if (cmd.startsWith("poll_timeout ")) {
+    long p = line.substring(13).toInt();
+    bool ok = setPollTimeoutValue(p);
+    out.printf("poll_timeout set to %lu ms%s\n", pollTimeoutMs, ok ? "" : " (save failed)");
+  }
+  else if (cmd == "goto_timeout") {
+    printGotoTimeoutValue(out);
+  }
+  else if (cmd.startsWith("goto_timeout ")) {
+    long p = line.substring(13).toInt();
+    bool ok = setGotoTimeoutValue(p);
+    out.printf("goto_timeout set to %lu ms%s\n", gotoTimeoutMs, ok ? "" : " (save failed)");
+  }
+  else if (cmd == "command_stream") {
+    printCommandStreamValue(out);
+  }
+  else if (cmd == "command_stream on") {
+    setCommandStreamEnabled(true);
+    out.println("command_stream enabled for this boot.");
+  }
+  else if (cmd == "command_stream off") {
+    setCommandStreamEnabled(false);
+    out.println("command_stream disabled for this boot.");
   }
   else if (cmd == "idlepoll" || cmd == "poll idle") {
-    out.printf("Idle poll interval: %lu ms\n", idlePollIntervalMs);
-    out.printf("Effective poll interval: %lu ms (%s)\n",
-               effectiveMountPollIntervalMs(),
-               positionDemandActive() ? "active demand" : "idle");
+    out.println("Idle polling was removed; use command_delay and command_stream.");
   }
   else if (cmd.startsWith("idlepoll ") || cmd.startsWith("poll idle ")) {
-    String arg = cmd.startsWith("idlepoll ") ? line.substring(9) : line.substring(10);
-    arg.trim();
-    long p = arg.toInt();
-    if (p < 0) p = 0;
-    if (p > 60000) p = 60000;
-    idlePollIntervalMs = (unsigned long)p;
-    resetMountPollScheduler();
-    bool ok = savePersistentSettings();
-    out.printf("Idle poll interval set to %lu ms saved=%d\n", idlePollIntervalMs, ok ? 1 : 0);
+    out.println("Idle polling was removed; command ignored. Use command_delay and command_stream.");
   }
   else if (cmd == "nudge az+") out.printf("nudge az+ result: %s\n", nudgeRelativeAltAz(0.0, nudgeRateDeg[1]) ? "OK" : "FAILED");
   else if (cmd == "nudge az-") out.printf("nudge az- result: %s\n", nudgeRelativeAltAz(0.0, -nudgeRateDeg[1]) ? "OK" : "FAILED");
@@ -5161,14 +6573,15 @@ void telnetRunCommand(String line, Print &out) {
       pass.trim();
       staRuntimeDisabled = false;
       bool saved = saveWiFiConfig(ssid, pass);
-      bool connected = false;
+      bool connectionScheduled = false;
       if (saved) {
         WiFi.mode(WIFI_STA);
-        startFallbackAP();
-        connected = connectConfiguredSTA();
+        apRunning = false;
+        connectConfiguredSTA();
+        connectionScheduled = true;
       }
-      out.printf("STA save=%d connected=%d ssid=%s ip=%s status=%s\n",
-                 saved ? 1 : 0, connected ? 1 : 0, staSsid.c_str(),
+      out.printf("STA save=%d connection_scheduled=%d ssid=%s ip=%s status=%s\n",
+                 saved ? 1 : 0, connectionScheduled ? 1 : 0, staSsid.c_str(),
                  WiFi.localIP().toString().c_str(), lastWifiStatus.c_str());
     }
   }
@@ -5211,10 +6624,10 @@ void telnetRunCommand(String line, Print &out) {
   }
 
   else if (cmd == "reboot" || cmd == "restart") {
+    telnetMenuLevel = 0;
     out.println("WARNING: reboot will disconnect this Telnet session.");
-    out.println("Reboot command received; restarting ESP32...");
-    delay(250);
-    ESP.restart();
+    out.println("Reboot command received; restart scheduled.");
+    scheduleRestart("telnet reboot");
   }
   else if (cmd == "exit" || cmd == "quit") {
     out.println("Closing Telnet session by request.");
@@ -5264,10 +6677,7 @@ void telnetExecuteCommand(String line, Print &out) {
   telnetRunCommand(line, out);
 }
 
-void handleConsole() {
-  if (!Serial.available()) return;
-
-  String line = Serial.readStringUntil('\n');
+static void handleConsoleLine(String line) {
   line.trim();
   String cmd = line;
   cmd.toLowerCase();
@@ -5319,6 +6729,10 @@ void handleConsole() {
     Serial.println("=== End Current State ===");
   }
 
+  else if (cmd == "mounttrace" || cmd == "trace") {
+    mountTraceDump(Serial);
+  }
+
   else if (cmd == "system_health" || cmd == "systemhealth" || cmd == "health") {
     Serial.println();
     Serial.println("=== System Health ===");
@@ -5331,9 +6745,8 @@ void handleConsole() {
   }
 
   else if (cmd == "reboot" || cmd == "restart") {
-    Serial.println("Reboot command received; restarting ESP32...");
-    delay(150);
-    ESP.restart();
+    Serial.println("Reboot command received; restart scheduled.");
+    scheduleRestart("serial reboot");
   }
 
   else if (cmd == "web" || cmd == "web status" || cmd == "webserver" || cmd == "webserver status") {
@@ -5390,7 +6803,8 @@ void handleConsole() {
   }
 
   else if (cmd == "telnet" || cmd == "telnet status") {
-    Serial.printf("Telnet console: port=%u password=%s client=%s auth=%s commands=%lu authFailures=%lu\n",
+    Serial.printf("Telnet console: enabled=%s port=%u password=%s client=%s auth=%s commands=%lu authFailures=%lu\n",
+                  telnetEnabled ? "yes" : "no",
                   TELNET_PORT,
                   telnetMaskedPassword().c_str(),
                   (telnetClient && telnetClient.connected()) ? "connected" : "not connected",
@@ -5443,14 +6857,15 @@ void handleConsole() {
       pass.trim();
       staRuntimeDisabled = false;
       bool saved = saveWiFiConfig(ssid, pass);
-      bool connected = false;
+      bool connectionScheduled = false;
       if (saved) {
         WiFi.mode(WIFI_STA);
-        startFallbackAP();
-        connected = connectConfiguredSTA();
+        apRunning = false;
+        connectConfiguredSTA();
+        connectionScheduled = true;
       }
-      Serial.printf("STA save=%d connected=%d ssid=%s ip=%s status=%s\n",
-                    saved ? 1 : 0, connected ? 1 : 0, staSsid.c_str(),
+      Serial.printf("STA save=%d connection_scheduled=%d ssid=%s ip=%s status=%s\n",
+                    saved ? 1 : 0, connectionScheduled ? 1 : 0, staSsid.c_str(),
                     WiFi.localIP().toString().c_str(), lastWifiStatus.c_str());
     }
   }
@@ -5503,58 +6918,86 @@ void handleConsole() {
   }
 
   else if (cmd == "testinit") {
-    bool ok = testInit();
-    Serial.printf("testinit result: %s\n", ok ? "OK" : "FAILED");
+    requestMountPositionRead(false, "console testinit");
+    Serial.println("testinit queued as a serialized background E read; the loop remains available while the mount responds.");
   }
 
   else if (cmd == "get") {
-    double ra = 0.0;
-    double dec = 0.0;
-    bool ok = getRaDec(ra, dec, true);
-    Serial.printf("get result: %s\n", ok ? "OK" : "FAILED");
+    requestMountPositionRead(false, "console get");
+    Serial.println("get queued as a serialized background E read; read the current position from status after completion.");
   }
 
   else if (cmd == "getaltaz") {
-    double alt = 0.0;
-    double az = 0.0;
-    bool ok = getAltAz(alt, az, true);
-    Serial.printf("getaltaz result: %s\n", ok ? "OK" : "FAILED");
+    requestMountPositionRead(false, "console getaltaz");
+    Serial.println("getaltaz queued as a serialized background E read; Alt/Az will be recomputed from the returned RA/Dec.");
+  }
+
+  else if (cmd == "rebaseline") {
+    Serial.println(rebaselineMountPosition()
+                     ? "Mount position cache cleared; next valid response will establish the baseline."
+                     : "Mount re-baseline rejected while the mount is busy.");
+  }
+
+  else if (cmd == "rawmount" || cmd.startsWith("rawmount ")) {
+    runRawMountQuery(line);
+  }
+
+  else if (cmd == "rawcycle" || cmd.startsWith("rawcycle ")) {
+    runRawCycleTest(line);
   }
 
   else if (cmd == "rates") {
-    Serial.printf("Nudge rates: %.3f %.3f %.3f %.3f poll=%lu idlePoll=%lu effectivePoll=%lu demand=%s throttle=%lu\n",
+    Serial.printf("Nudge rates: %.3f %.3f %.3f %.3f commandDelay=%lu stream=%s throttle=%lu\n",
                   nudgeRateDeg[0], nudgeRateDeg[1], nudgeRateDeg[2], nudgeRateDeg[3],
-                  pollIntervalMs, idlePollIntervalMs, effectiveMountPollIntervalMs(),
-                  positionDemandActive() ? "active" : "idle", minClientPollIntervalMs);
+                  pollIntervalMs, commandStreamEnabled ? "on" : "off", minClientPollIntervalMs);
   }
 
-  else if (cmd == "mountpoll") {
-    printMountPollValue(Serial);
+  else if (cmd == "command_delay") {
+    printCommandDelayValue(Serial);
   }
 
-  else if (cmd.startsWith("mountpoll ")) {
-    long p = line.substring(10).toInt();
-    bool ok = setMountPollValue(p);
-    Serial.printf("mountpoll set to %lu ms%s\n", pollIntervalMs, ok ? "" : " (save failed)");
+  else if (cmd.startsWith("command_delay ")) {
+    long p = line.substring(14).toInt();
+    bool ok = setCommandDelayValue(p);
+    Serial.printf("command_delay set to %lu ms%s\n", pollIntervalMs, ok ? "" : " (save failed)");
+  }
+  else if (cmd == "poll_timeout") {
+    printPollTimeoutValue(Serial);
+  }
+  else if (cmd.startsWith("poll_timeout ")) {
+    long p = line.substring(13).toInt();
+    bool ok = setPollTimeoutValue(p);
+    Serial.printf("poll_timeout set to %lu ms%s\n", pollTimeoutMs, ok ? "" : " (save failed)");
+  }
+  else if (cmd == "goto_timeout") {
+    printGotoTimeoutValue(Serial);
+  }
+  else if (cmd.startsWith("goto_timeout ")) {
+    long p = line.substring(13).toInt();
+    bool ok = setGotoTimeoutValue(p);
+    Serial.printf("goto_timeout set to %lu ms%s\n", gotoTimeoutMs, ok ? "" : " (save failed)");
+  }
+
+  else if (cmd == "command_stream") {
+    printCommandStreamValue(Serial);
+  }
+
+  else if (cmd == "command_stream on") {
+    setCommandStreamEnabled(true);
+    Serial.println("command_stream enabled for this boot.");
+  }
+
+  else if (cmd == "command_stream off") {
+    setCommandStreamEnabled(false);
+    Serial.println("command_stream disabled for this boot.");
   }
 
   else if (cmd == "idlepoll" || cmd == "poll idle") {
-    Serial.printf("Idle poll interval: %lu ms\n", idlePollIntervalMs);
-    Serial.printf("Effective poll interval: %lu ms (%s)\n",
-                  effectiveMountPollIntervalMs(),
-                  positionDemandActive() ? "active demand" : "idle");
+    Serial.println("Idle polling was removed; use command_delay and command_stream.");
   }
 
   else if (cmd.startsWith("idlepoll ") || cmd.startsWith("poll idle ")) {
-    String arg = cmd.startsWith("idlepoll ") ? line.substring(9) : line.substring(10);
-    arg.trim();
-    long p = arg.toInt();
-    if (p < 0) p = 0;
-    if (p > 60000) p = 60000;
-    idlePollIntervalMs = (unsigned long)p;
-    resetMountPollScheduler();
-    bool ok = savePersistentSettings();
-    Serial.printf("Idle poll interval set to %lu ms saved=%d\n", idlePollIntervalMs, ok ? 1 : 0);
+    Serial.println("Idle polling was removed; command ignored. Use command_delay and command_stream.");
   }
 
   else if (cmd == "nudge az+") Serial.printf("nudge az+ result: %s\n", nudgeRelativeAltAz(0.0, nudgeRateDeg[1]) ? "OK" : "FAILED");
@@ -5564,6 +7007,33 @@ void handleConsole() {
   else if (cmd == "drain") drainMount();
   else if (cmd == "pos") Serial.println(currentStateText());
   else { Serial.print("Unknown command: "); Serial.println(line); Serial.println("Type help."); }
+}
+
+void handleConsole() {
+  // Consume only a bounded amount of already-buffered input. A partial line
+  // remains in the buffer and never causes Stream::readStringUntil() to wait.
+  uint8_t consumed = 0;
+  while (Serial.available() && consumed++ < 48) {
+    char ch = (char)Serial.read();
+    if (ch == '\r') {
+      if (serialInputBuffer.length() > 0) {
+        handleConsoleLine(serialInputBuffer);
+        serialInputBuffer = "";
+      }
+      serialInputSawCR = true;
+      continue;
+    }
+    if (ch == '\n') {
+      if (!serialInputSawCR && serialInputBuffer.length() > 0) {
+        handleConsoleLine(serialInputBuffer);
+        serialInputBuffer = "";
+      }
+      serialInputSawCR = false;
+      continue;
+    }
+    serialInputSawCR = false;
+    if (serialInputBuffer.length() < 240) serialInputBuffer += ch;
+  }
 }
 
 
@@ -5810,6 +7280,10 @@ void startHttpsSetupServer() {
   if (httpsSetupServerHandle) return;
 
   httpd_ssl_config_t conf = HTTPD_SSL_CONFIG_DEFAULT();
+  // GPS Sync is a single-browser transaction. The SSL server's default
+  // four-client budget is too expensive alongside the normal HTTP/Alpaca
+  // listeners on a 4 MB ESP32, and can starve the TLS handshake heap.
+  conf.httpd.max_open_sockets = 1;
   conf.port_secure = HTTPS_SETUP_PORT;
   conf.servercert = (const unsigned char *)HTTPS_SETUP_CERT;
   conf.servercert_len = strlen(HTTPS_SETUP_CERT) + 1;
@@ -5932,8 +7406,157 @@ void handleFullWifiRebootPage() {
 
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "text/html", page);
-  delay(900);
-  ESP.restart();
+  scheduleRestart("Full WiFi web reboot");
+}
+
+static void registerAndStartFullWifiServices() {
+  if (fullWifiNetworkStarted) return;
+  if (!webServer || !alpacaServer) {
+    Serial.println("[BOOT] Full WiFi service allocation incomplete; retrying later");
+    return;
+  }
+
+  activeServer = webServer;
+  LOG_WEB_I("Registering web UI routes on port %u", HTTP_WEB_PORT);
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/http_health", HTTP_GET, handleHttpHealthPage);
+  server.on("/help", HTTP_GET, handleHelpPage);
+  server.on("/status", HTTP_GET, handleStatusPage);
+  server.on("/api/summary", HTTP_GET, handleCompactStatusPage);
+  server.on("/alignment_status", HTTP_GET, handleAlignmentStatusPage);
+  server.on("/alignment_action", HTTP_GET, handleAlignmentActionPage);
+  server.on("/mount_rebaseline", HTTP_GET, handleMountRebaselinePage);
+  server.on("/btstatus", HTTP_GET, handleBtStatusPage);
+  server.on("/bsc5_data", HTTP_GET, handleBsc5DataPage);
+  server.on("/status_text", HTTP_GET, handleStatusTextPage);
+  server.on("/sys_text", HTTP_GET, handleSystemTextPage);
+  server.on("/setwifi", HTTP_GET, handleSetWiFiPage);
+  server.on("/clearwifi", HTTP_GET, handleClearWiFiPage);
+  server.on("/setap", HTTP_GET, handleSetApPage);
+  server.on("/set_telnet", HTTP_GET, handleSetTelnetPage);
+  server.on("/setmode", HTTP_GET, handleSetModePage);
+  server.on("/reboot", HTTP_GET, handleFullWifiRebootPage);
+  server.on("/setbtpoll", HTTP_GET, handleSetBtPollPage);
+  server.on("/start_https", HTTP_GET, handleStartHttpsPage);
+  server.on("/timeloc_status", HTTP_GET, handleTimeLocationStatusPage);
+  server.on("/https_setup", HTTP_GET, handleHttpsSetupRedirectPage);
+  server.on("/mount_test", HTTP_GET, handleMountTestPage);
+  server.on("/logs", HTTP_GET, handleLogsPage);
+  server.on("/setup_action", HTTP_GET, handleSetupActionPage);
+  server.on("/setlog", HTTP_GET, handleSetLogPage);
+  server.on("/setaltlimits", HTTP_GET, handleSetAltLimitsPage);
+  server.on("/setdeclimits", HTTP_GET, handleSetDecLimitsPage);
+  server.on("/setrates", HTTP_GET, handleSetRatesPage);
+  server.on("/setwebrate", HTTP_GET, handleSetWebRatePage);
+  server.on("/set_site_time", HTTP_GET, handleSetSiteTimePage);
+  server.on("/set_manual_site_time", HTTP_GET, handleSetManualSiteTimePage);
+  server.on("/set_device_site_time", HTTP_GET, handleSetDeviceSiteTimePage);
+  server.on("/webnudge", HTTP_GET, handleWebNudgePage);
+  server.on("/getradecweb", HTTP_GET, handleGetRaDecWebPage);
+  server.on("/getaltazweb", HTTP_GET, handleGetAltAzWebPage);
+  server.on("/webgoto_radec", HTTP_GET, handleWebGotoRaDecPage);
+  server.on("/webgoto_altaz", HTTP_GET, handleWebGotoAltAzPage);
+  server.on("/resetrates", HTTP_GET, handleResetRatesPage);
+  server.on("/clearlogs", HTTP_GET, handleClearLogsPage);
+  server.on("/clearlogalert", HTTP_GET, handleClearLogAlertPage);
+  server.on("/fetch_ip_location", HTTP_GET, handleFetchIpLocationPage);
+  server.on("/use_ip_location", HTTP_GET, handleUseIpLocationPage);
+  server.on("/setntp", HTTP_GET, handleSetNtpPage);
+  server.on("/syncntp", HTTP_GET, handleSyncNtpPage);
+  server.on("/clearsettings", HTTP_GET, handleClearSettingsPage);
+  server.onNotFound(handleWebNotFound);
+  webServer->on("/mode", handleModeRedirectHome);
+  const char* headerKeys[] = {"Host"};
+  webServer->collectHeaders(headerKeys, 1);
+  server.begin();
+  Serial.printf("[WEB] HTTP server started on port %u; AP=%s STA=%s heap=%u\n",
+                HTTP_WEB_PORT,
+                WiFi.softAPIP().toString().c_str(),
+                WiFi.localIP().toString().c_str(),
+                ESP.getFreeHeap());
+
+  activeServer = alpacaServer;
+  LOG_ALP_I("Registering Alpaca API routes on port %u", ALPACA_PORT);
+  server.on("/management/apiversions", HTTP_GET, handleManagementApiVersions);
+  server.on("/management/v1/description", HTTP_GET, handleManagementDescription);
+  server.on("/management/v1/configureddevices", HTTP_GET, handleConfiguredDevices);
+  server.onNotFound(handleNotFound);
+  server.begin();
+  Serial.printf("[ALPACA] HTTP server started on port %u\n", ALPACA_PORT);
+
+  activeServer = webServer;
+  fullWifiNetworkStarted = true;
+}
+
+static void startFullWifiRuntime(const char* reason) {
+  if (fullWifiNetworkStarted) return;
+
+  Serial.printf("[BOOT] Starting Full WiFi runtime (%s)\n", reason ? reason : "automatic startup");
+  stopBluetoothService();
+  setBluetoothTinyWebRuntimeEnabled(false);
+  wifiRuntimeEnabled = true;
+  bridgeMode = BRIDGE_MODE_WIFI_FULL;
+  startupPhase = STARTUP_WIFI_FULL;
+  startupModeSource = "automatic Bluetooth wait";
+  startupModePinUsed = startupForceBtPin ? BT_STARTUP_FORCE_PIN : -1;
+
+  setupWiFiFromSavedConfig();
+  allocateNetworkServiceObjects();
+  // PsychicHttp requires an active network interface when begin() is
+  // called. With STA-only boot there is no IP yet, so listener startup is
+  // deferred until serviceFullWifiNetworkStartup() sees STA_GOT_IP or an
+  // intentionally started fallback AP.
+  Serial.printf("[BOOT] Full WiFi network pending: mode=%s AP=%s STA=%s\n",
+                wifiModeText.c_str(),
+                WiFi.softAPIP().toString().c_str(),
+                WiFi.localIP().toString().c_str());
+}
+
+static void serviceFullWifiNetworkStartup() {
+  if (startupPhase != STARTUP_WIFI_FULL || fullWifiNetworkStarted ||
+      !webServer || !alpacaServer) return;
+
+  bool networkReady = apRunning;
+#if defined(ESP32)
+  networkReady = networkReady || WiFi.status() == WL_CONNECTED;
+#else
+  networkReady = networkReady || WiFi.status() == WL_CONNECTED;
+#endif
+  if (!networkReady) return;
+
+  startFullNetworkListeners();
+  registerAndStartFullWifiServices();
+
+#if defined(ESP32)
+  if (HTTPS_WEB_AUTO_START) {
+    startHttpsSetupServer();
+  } else {
+    Serial.printf("HTTPS GPS Sync auto-start disabled; HTTP UI is active on port %u. Use GPS Sync button to start HTTPS on demand.\n", HTTP_WEB_PORT);
+  }
+#endif
+
+  Serial.printf("[BOOT] Full WiFi ready: mode=%s AP=%s STA=%s\n",
+                wifiModeText.c_str(),
+                WiFi.softAPIP().toString().c_str(),
+                WiFi.localIP().toString().c_str());
+}
+
+static void serviceStartupPhase() {
+#if defined(ESP32)
+  if (startupPhase != STARTUP_BT_WAIT) return;
+
+  if (bluetoothClientConnected()) {
+    startupPhase = STARTUP_BT_ONLY;
+    startupModeSource = "Bluetooth client connected";
+    startupModePinUsed = -1;
+    Serial.println("[BOOT] Bluetooth client connected; staying in Bluetooth-only mode until reset");
+    return;
+  }
+
+  if (millis() - startupPhaseStartedMs >= BT_STARTUP_WAIT_MS) {
+    startFullWifiRuntime("60-second Bluetooth wait expired");
+  }
+#endif
 }
 
 void setup() {
@@ -5945,6 +7568,11 @@ delay(500);
   Serial.println();
   Serial.printf("%s %s\n", FW_NAME, FW_VERSION);
 #if defined(ESP32)
+  heartbeatLedBegin();
+  Serial.printf("[BOOT] status LED: %s GPIO%d active_%s; off=idle solid=BT wait/client slow=mount normal=WiFi fast=combined fault\n",
+                HEARTBEAT_LED_ENABLED ? "enabled" : "disabled",
+                HEARTBEAT_LED_PIN,
+                HEARTBEAT_LED_ACTIVE_LOW ? "low" : "high");
   Serial.println("ESP32/WROOM build: HardwareSerial UART2 on GPIO16/GPIO17; Stellarium receive-buffer fix active");
 #endif
   Serial.printf("Board: %s\n", BOARD_NAME);
@@ -5960,14 +7588,9 @@ delay(500);
   if (!loadPersistentSettings()) {
     Serial.println("[NVS] No saved NVS settings; using defaults");
   }
-  if (ESP32_BOOT_DISABLE_BACKGROUND_POLLING) {
-    pollIntervalMs = 0;
-    resetMountPollScheduler();
-    Serial.println("[BOOT] ESP32 background mount polling disabled at boot");
-  }
-  if (!ESP32_BOOT_DISABLE_BACKGROUND_POLLING) {
-    Serial.printf("[BOOT] ESP32 background mount polling loaded at %lu ms\n", pollIntervalMs);
-  }
+  Serial.printf("[BOOT] ESP32 command delay loaded at %lu ms; command stream=%s\n",
+                pollIntervalMs,
+                commandStreamEnabled ? "enabled" : "disabled");
   if (ESP32_BOOT_AP_ONLY) {
     ntpEnabled = false;
     staConfigured = false;
@@ -5989,84 +7612,68 @@ delay(500);
 #endif
 
   Serial.println("[BOOT] network/mode setup begin");
+  // Read legacy mode data for compatibility, but never use it to select boot.
   loadBridgeMode();
-  applyGpioStartupModeOverride();
-  Serial.printf("[BOOT] bridge mode: %s source=%s pin=%d\n", bridgeModeName(), startupModeSource.c_str(), startupModePinUsed);
-  if (bridgeMode == BRIDGE_MODE_BT_MIN_WEB) {
-    ntpEnabled = false;
-    loadBluetoothLitePollInterval();
-    if (pollIntervalMs > 60000) pollIntervalMs = 2000;
-    resetMountPollScheduler();
-    resetMountPollFailures();
-#if defined(ESP32)
-    loadWiFiConfig(); // use saved STA/AP settings in exclusive STA-only or AP-only mode, but do not start the full WebServer.h UI
-    WiFi.persistent(false);
-    WiFi.disconnect(true, true);
-    WiFi.softAPdisconnect(true);
-    delay(150);
-    staRuntimeDisabled = false; // BT should use saved STA when configured, not force AP-only
-    setupWiFiFromSavedConfig();
-    setBluetoothTinyWebRuntimeEnabled(btLiteBootWebEnabled);
-    if (btLiteBootWebEnabled) {
-      startTinySetupServer();
-      Serial.println("[BT_MIN] tiny setup web server active");
-    } else {
-      Serial.println("[BT_MIN] tiny setup web server disabled; Telnet-only BT boot");
-    }
-    startTelnetConsoleServer("BT boot");
-#endif
-    wifiModeText = String(btLiteBootWebEnabled ? "BT exclusive WiFi + " : "BT Telnet-only WiFi + ") + wifiModeText;
-    lastWifiStatus = String(btLiteBootWebEnabled ? "BT: full WebServer UI skipped; tiny setup server on saved WiFi mode. " : "BT Telnet-only: tiny setup server disabled on saved WiFi mode. ") + lastWifiStatus;
-    Serial.printf("[BOOT] BT: tiny web=%s, Telnet active, WebServer.h services skipped, NTP disabled in BT mode, independent interval-only mount polling enabled at %lu ms\n", btLiteBootWebEnabled ? "enabled" : "disabled", pollIntervalMs);
-  } else {
-    setupWiFiFromSavedConfig();
-  }
-  Serial.println("[BOOT] network/mode setup done");
-
 #if defined(ESP32)
   ALPACA_PORT = 11111;
-  Serial.printf("[ALPACA] Forcing Alpaca HTTP server to port %u\n", ALPACA_PORT);
+  pinMode(BT_STARTUP_FORCE_PIN, INPUT_PULLUP);
+  delay(75);
+  startupForceBtPin = (digitalRead(BT_STARTUP_FORCE_PIN) == LOW);
+  WiFi.persistent(false);
+  WiFi.disconnect(true, true);
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_OFF);
+  delay(150);
+  setBluetoothTinyWebRuntimeEnabled(false);
 #endif
 
-  Serial.printf("WiFi mode: %s\n", wifiModeText.c_str());
-  Serial.printf("AP SSID: %s\n", apSsid.c_str());
-  Serial.printf("AP IP: %s\n", WiFi.softAPIP().toString().c_str());
-  Serial.printf("STA SSID: %s\n", staSsid.c_str());
-  Serial.printf("STA IP: %s\n", WiFi.localIP().toString().c_str());
-  Serial.printf("Web UI HTTP port: %u\n", HTTP_WEB_PORT);
-  if (bridgeMode == BRIDGE_MODE_WIFI_FULL) {
-    Serial.printf("Alpaca HTTP port: %u\n", ALPACA_PORT);
-    Serial.printf("LX200/SkySafari TCP port: %u\n", LX200_PORT);
-    Serial.printf("Stellarium TCP port: %u\n", STELLARIUM_PORT);
-    Serial.printf("Telnet console port: %u\n", TELNET_PORT);
-    Serial.printf("Alpaca UDP discovery port: %u\n", ALPACA_DISCOVERY_PORT);
+  // The same serialized command stream is used in BT-only and Full WiFi.
+  // Do not restore the obsolete separate BT polling interval.
+  resetMountPollScheduler();
+  resetMountPollFailures();
+  bridgeMode = BRIDGE_MODE_BT_MIN_WEB;
+  wifiRuntimeEnabled = false;
+  staConnected = false;
+  apRunning = false;
+  startupPhaseStartedMs = millis();
+  startupModeSource = "automatic Bluetooth wait";
+  startupModePinUsed = startupForceBtPin ? BT_STARTUP_FORCE_PIN : -1;
+  wifiModeText = "Bluetooth wait";
+  lastWifiStatus = "WiFi held off during Bluetooth startup wait";
+
+#if defined(ESP32)
+  if (ESP32_BOOT_WEB_ONLY || ESP32_BOOT_AP_ONLY) {
+    startupPhase = STARTUP_WIFI_FULL;
+    startFullWifiRuntime(ESP32_BOOT_WEB_ONLY ? "WEB_ONLY build override" : "AP_ONLY build override");
   } else {
-    Serial.println("Bluetooth minimal mode: Alpaca, Stellarium, SkySafari WiFi, and Alpaca discovery disabled; Telnet console enabled if WiFi is on");
+    startupPhase = startupForceBtPin ? STARTUP_BT_ONLY : STARTUP_BT_WAIT;
+    setupBluetoothService(false);
+    if (startupPhase == STARTUP_BT_ONLY) {
+      Serial.printf("[BOOT] GPIO%d grounded; Bluetooth-only mode forced until reset\n", BT_STARTUP_FORCE_PIN);
+    } else {
+      Serial.printf("[BOOT] Bluetooth-only wait active for %lu seconds; WiFi and TCP/HTTP services are off\n", BT_STARTUP_WAIT_MS / 1000UL);
+    }
   }
-
-#if defined(ESP32)
-  setupBluetoothService(ESP32_BOOT_WEB_ONLY || bridgeMode == BRIDGE_MODE_WIFI_FULL);
 #else
-  setupBluetoothService(false);
+  startupPhase = STARTUP_WIFI_FULL;
+  startFullWifiRuntime("no Classic Bluetooth on this board");
 #endif
 
-  allocateNetworkServiceObjects();
+  Serial.printf("[BOOT] startup phase=%s source=%s pin=%d\n",
+                startupPhaseName(), startupModeSource.c_str(), startupModePinUsed);
+  Serial.printf("[BOOT] command stream delay=%lu ms; stream=%s\n",
+                pollIntervalMs, commandStreamEnabled ? "enabled" : "disabled");
 
-#if defined(ESP32)
-  if (ESP32_BOOT_WEB_ONLY || bridgeMode == BRIDGE_MODE_BT_MIN_WEB) {
-    Serial.println("[BT_MIN] UDP/LX200 WiFi/Stellarium listeners skipped; Telnet starts separately in BT");
-  } else
-#endif
-  {
-    startFullNetworkListeners();
-  }
-
-  if (bridgeMode == BRIDGE_MODE_WIFI_FULL && webServer) {
+  if (false && bridgeMode == BRIDGE_MODE_WIFI_FULL && webServer) {
     activeServer = webServer;
     LOG_WEB_I("Registering web UI routes on port %u", HTTP_WEB_PORT);
     server.on("/", HTTP_GET, handleRoot);
     server.on("/http_health", HTTP_GET, handleHttpHealthPage);
     server.on("/status", HTTP_GET, handleStatusPage);
+    server.on("/api/summary", HTTP_GET, handleCompactStatusPage);
+    server.on("/alignment_status", HTTP_GET, handleAlignmentStatusPage);
+    server.on("/alignment_action", HTTP_GET, handleAlignmentActionPage);
+    server.on("/mount_rebaseline", HTTP_GET, handleMountRebaselinePage);
     server.on("/btstatus", HTTP_GET, handleBtStatusPage);
     server.on("/bsc5_data", HTTP_GET, handleBsc5DataPage);
     server.on("/status_text", HTTP_GET, handleStatusTextPage);
@@ -6074,6 +7681,7 @@ delay(500);
     server.on("/setwifi", HTTP_GET, handleSetWiFiPage);
     server.on("/clearwifi", HTTP_GET, handleClearWiFiPage);
     server.on("/setap", HTTP_GET, handleSetApPage);
+    server.on("/set_telnet", HTTP_GET, handleSetTelnetPage);
     server.on("/setmode", HTTP_GET, handleSetModePage);
     server.on("/reboot", HTTP_GET, handleFullWifiRebootPage);
     server.on("/setbtpoll", HTTP_GET, handleSetBtPollPage);
@@ -6141,7 +7749,7 @@ delay(500);
   activeServer = webServer;
 
 #if defined(ESP32)
-  if (bridgeMode == BRIDGE_MODE_WIFI_FULL) {
+  if (false && bridgeMode == BRIDGE_MODE_WIFI_FULL) {
     if (HTTPS_WEB_AUTO_START) {
       startHttpsSetupServer();
     } else {
@@ -6168,20 +7776,31 @@ delay(500);
 void loop() {
   unsigned long loopStart = millis();
 
-  // Highest-priority task: maintain the configured mount poll interval before
-  // servicing console, web, protocol, Telnet, or other lower-priority work.
-  serviceMountPolling();
-
 #if defined(ESP32)
   serviceHttpsSetupStop();
 #endif
 
   handleConsole();
-  serviceMountPolling();
+  serviceStartupPhase();
+  statusLedService();
+
+  // During the wait window Bluetooth is the only active service.  Avoid
+  // touching WiFi, HTTP, Telnet, NTP, or the mount until a client connects
+  // or the wait expires.
+  if (startupPhase == STARTUP_BT_WAIT) {
+    lastLoopTimeMs = millis() - loopStart;
+    if (lastLoopTimeMs > maxLoopTimeMs) maxLoopTimeMs = lastLoopTimeMs;
+    lastLoopLatencyMs = lastLoopTimeMs;
+    if (lastLoopLatencyMs > maxLoopLatencyMs) maxLoopLatencyMs = lastLoopLatencyMs;
+    delay(1);
+    return;
+  }
+
   serviceHttpServers();
-  serviceMountPolling();
   serviceRestart();
-  serviceMountPolling();
+  serviceWiFiRecovery();
+  serviceFullWifiNetworkStartup();
+  serviceApproxLocationFetch();
 
 #if defined(ESP32)
   if (ESP32_BOOT_WEB_ONLY) {
@@ -6193,48 +7812,45 @@ void loop() {
                     WiFi.softAPgetStationNum(),
                     ESP.getFreeHeap());
     }
+    serviceRawCycleTest();
+    serviceRawMountQuery();
+    serviceMountCommandStream();
     lastLoopTimeMs = millis() - loopStart;
     if (lastLoopTimeMs > maxLoopTimeMs) maxLoopTimeMs = lastLoopTimeMs;
     lastLoopLatencyMs = lastLoopTimeMs;
     if (lastLoopLatencyMs > maxLoopLatencyMs) maxLoopLatencyMs = lastLoopLatencyMs;
-    yield();
+    delay(1);
     return;
   }
 #endif
 
   if (bridgeMode == BRIDGE_MODE_WIFI_FULL) {
     handleAlpacaDiscovery();
-    serviceMountPolling();
     handleLX200Server();
-    serviceMountPolling();
     handleStellariumServer();
-    serviceMountPolling();
     serviceTelnetConsole();
-    serviceMountPolling();
     serviceNtpSync();
-    serviceMountPolling();
     serviceGotoCompletionWatch();
     serviceGotoQueue();
     serviceAsyncSlew();
   } else {
     serviceTinySetupServer();
-    serviceMountPolling();
     serviceTelnetConsole();
-    serviceMountPolling();
     handleBluetoothLX200();
     serviceBluetoothClientWifiCoexistence();
-    serviceMountPolling();
     serviceGotoCompletionWatch();
     serviceGotoQueue();
     serviceAsyncSlew();
   }
   applyPendingSiteTimeUpdate();
-  serviceMountPolling();
+  serviceRawCycleTest();
+  serviceRawMountQuery();
+  serviceMountCommandStream();
 
   lastLoopTimeMs = millis() - loopStart;
   if (lastLoopTimeMs > maxLoopTimeMs) maxLoopTimeMs = lastLoopTimeMs;
   lastLoopLatencyMs = lastLoopTimeMs;
   if (lastLoopLatencyMs > maxLoopLatencyMs) maxLoopLatencyMs = lastLoopLatencyMs;
 
-  yield();
+  delay(1);
 }

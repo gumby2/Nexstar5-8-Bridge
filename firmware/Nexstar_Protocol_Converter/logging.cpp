@@ -1,4 +1,5 @@
 #include "logging.h"
+#include "settings.h"
 #include <stdarg.h>
 #if defined(ESP32)
   #include <WiFi.h>
@@ -15,8 +16,9 @@ extern bool telnetLiveLogEnabled;
 extern uint32_t telnetLiveLogLines;
 #endif
 
-int LOG_LEVEL = LOG_WARN;
+int LOG_LEVEL = LOG_INFO;
 uint16_t LOG_SUBSYSTEM_MASK = LOG_CAT_ALL;
+bool serialMirrorFullWifiLogsEnabled = true;
 
 bool logAlertActive = false;
 String logAlertText = "";
@@ -85,7 +87,7 @@ void addLogLine(const String &line) {
   }
 
 #if defined(ESP32) || defined(ESP8266)
-  if (SERIAL_MIRROR_FULL_WIFI_LOGS) {
+  if (SERIAL_MIRROR_FULL_WIFI_LOGS && serialMirrorFullWifiLogsEnabled) {
     Serial.println(stamped);
   }
 #endif

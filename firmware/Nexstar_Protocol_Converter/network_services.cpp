@@ -12,9 +12,9 @@ ESP8266WebServer *webServer = nullptr;
 ESP8266WebServer *alpacaServer = nullptr;
 ESP8266WebServer *activeServer = nullptr;
 #else
-WebServer *webServer = nullptr;
-WebServer *alpacaServer = nullptr;
-WebServer *activeServer = nullptr;
+AsyncWebCompatServer *webServer = nullptr;
+AsyncWebCompatServer *alpacaServer = nullptr;
+thread_local AsyncWebCompatServer *activeServer = nullptr;
 #endif
 
 WiFiUDP discoveryUdp;
@@ -71,7 +71,55 @@ String lastWifiStatus = "AP fallback";
 String startupModeSource = "saved settings";
 int startupModePinUsed = -1;
 
-const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
+const unsigned long WIFI_CONNECT_TIMEOUT_MS = 10000UL;
+static const uint8_t STA_RECOVERY_MAX_ATTEMPTS = 5;
+static const unsigned long STA_RECOVERY_WINDOW_MS = 60000UL;
+static const unsigned long STA_RECOVERY_RETRY_DELAY_MS = 2000UL;
+static bool staRecoveryActive = false;
+static unsigned long staRecoveryDeadlineMs = 0;
+static unsigned long staRecoveryNextRetryMs = 0;
+static uint8_t staRecoveryAttempts = 0;
+static unsigned long staRecoveryWindowStartedMs = 0;
+static bool staInitialConnectPending = false;
+
+#if defined(ESP32)
+uint32_t staDisconnectEvents = 0;
+uint8_t lastStaDisconnectReason = 0;
+unsigned long lastStaDisconnectMs = 0;
+static bool wifiEventDiagnosticsRegistered = false;
+
+static void wifiEventDiagnostics(WiFiEvent_t event, WiFiEventInfo_t info) {
+  switch (event) {
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
+      const uint8_t reason = info.wifi_sta_disconnected.reason;
+      staDisconnectEvents++;
+      lastStaDisconnectReason = reason;
+      lastStaDisconnectMs = millis();
+      Serial.printf("[WIFI_EVENT] STA_DISCONNECTED reason=%u name=%s t=%lu heap=%u min=%u\n",
+                    (unsigned)reason,
+                    WiFi.STA.disconnectReasonName((wifi_err_reason_t)reason),
+                    lastStaDisconnectMs,
+                    ESP.getFreeHeap(),
+                    ESP.getMinFreeHeap());
+      break;
+    }
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      Serial.printf("[WIFI_EVENT] STA_GOT_IP t=%lu ip=%s heap=%u\n",
+                    millis(),
+                    WiFi.localIP().toString().c_str(),
+                    ESP.getFreeHeap());
+      break;
+    default:
+      break;
+  }
+}
+
+static void registerWifiEventDiagnostics() {
+  if (wifiEventDiagnosticsRegistered) return;
+  WiFi.onEvent(wifiEventDiagnostics);
+  wifiEventDiagnosticsRegistered = true;
+}
+#endif
 
 #define GPIO_STARTUP_MODE_ENABLED 1
 #define GPIO_STARTUP_ACTIVE_LOW 1
@@ -140,6 +188,12 @@ static uint16_t readLE16Network(const uint8_t *p) {
 }
 
 void serviceHttpServers() {
+#if defined(ESP32)
+  // PsychicHttp owns the asynchronous listener and request callbacks. The
+  // compatibility object keeps the existing route handlers source-compatible
+  // while avoiding any main-loop handleClient/read/write work.
+  return;
+#else
   if (bridgeMode != BRIDGE_MODE_WIFI_FULL) return;
 
   if (webServer) {
@@ -150,6 +204,7 @@ void serviceHttpServers() {
     activeServer = alpacaServer;
     alpacaServer->handleClient();
   }
+#endif
 }
 
 void serviceNetworkClients() {
@@ -165,23 +220,10 @@ void serviceNetworkClients() {
 }
 
 void serviceNetworkDuringMountWait() {
-  serviceHttpServers();
-
-  if (bridgeMode == BRIDGE_MODE_WIFI_FULL) {
-    handleLX200Server();
-    handleStellariumServer();
-    handleAlpacaDiscovery();
-  }
-
-#if HAS_CLASSIC_BT
-  if (bridgeMode == BRIDGE_MODE_BT_MIN_WEB) {
-    delay(1);
-    yield();
-  }
-#endif
-
-  serviceNtpSync();
-  delay(1);
+  // Do not re-enter HTTP, LX200, Stellarium, Alpaca, Telnet, or NTP handlers
+  // from inside a serialized UART transaction. Re-entry can nest request
+  // handling and turn a bounded mount timeout into a network stall. The main
+  // loop services those handlers between mount transactions.
   yield();
 }
 
@@ -241,7 +283,6 @@ void serviceRestart() {
     LOG_WIFI_W("Restarting soft AP now to apply AP settings");
 #if defined(ESP32)
     WiFi.softAPdisconnect(true);
-    delay(150);
     apRunning = false;
     startFallbackAP();
 #endif
@@ -250,7 +291,6 @@ void serviceRestart() {
   if (restartPending && millis() >= restartAtMs) {
     LOGW("Restarting now to apply network/server configuration");
     stopBluetoothService();
-    delay(100);
     ESP.restart();
   }
 }
@@ -267,11 +307,8 @@ void runtimeWifiOff() {
   telnetLastWasCR = false;
 
   WiFi.disconnect(true, true);
-  delay(100);
   WiFi.softAPdisconnect(true);
-  delay(100);
   WiFi.mode(WIFI_OFF);
-  delay(150);
 
   apRunning = false;
   staConnected = false;
@@ -302,7 +339,6 @@ void runtimeWifiOn() {
   WiFi.disconnect(true, true);
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_OFF);
-  delay(150);
 
   setupWiFiFromSavedConfig();
   if (btLiteBootWebEnabled) {
@@ -330,7 +366,7 @@ void runtimeWifiOn() {
 }
 
 const char* bridgeModeName() {
-  return bridgeMode == BRIDGE_MODE_BT_MIN_WEB ? "BT / tiny setup AP" : "Full WiFi web";
+  return bridgeMode == BRIDGE_MODE_BT_MIN_WEB ? "Bluetooth only" : "Full WiFi web";
 }
 
 static bool readStartupModePinActive(int pin) {
@@ -423,10 +459,10 @@ String gpioStartupModeText() {
   return s;
 }
 
-void startFallbackAP() {
+void startFallbackAP(bool apOnly) {
   if (!apRunning) {
 #if defined(ESP32)
-    WiFi.mode(staRuntimeDisabled ? WIFI_AP : WIFI_STA);
+    WiFi.mode((staRuntimeDisabled || apOnly) ? WIFI_AP : WIFI_AP_STA);
 #endif
     IPAddress ip;
     if (!parseIpAddress(apIp, ip)) {
@@ -441,10 +477,10 @@ void startFallbackAP() {
     bool apOk = WiFi.softAP(runtimeApSsid().c_str(), apPass.length() ? apPass.c_str() : nullptr);
     apRunning = cfgOk && apOk;
     if (!apRunning) {
-      LOG_WIFI_E("Fallback AP start FAILED: cfg=%d ap=%d ssid=%s ip=%s", cfgOk ? 1 : 0, apOk ? 1 : 0, apSsid.c_str(), apIp.c_str());
+    LOG_WIFI_E("Fallback AP start FAILED: cfg=%d ap=%d ssid=%s ip=%s", cfgOk ? 1 : 0, apOk ? 1 : 0, runtimeApSsid().c_str(), apIp.c_str());
     }
   }
-  LOG_WIFI_I("Fallback AP active: SSID=%s IP=%s running=%d", apSsid.c_str(), WiFi.softAPIP().toString().c_str(), apRunning ? 1 : 0);
+  LOG_WIFI_I("Fallback AP active: SSID=%s IP=%s running=%d", runtimeApSsid().c_str(), WiFi.softAPIP().toString().c_str(), apRunning ? 1 : 0);
 }
 
 bool connectConfiguredSTA() {
@@ -452,57 +488,31 @@ bool connectConfiguredSTA() {
 
   if (!staConfigured || staSsid.length() == 0) {
     lastWifiStatus = "No STA configured; AP fallback active";
-    startFallbackAP();
+    startFallbackAP(true);
     wifiModeText = "AP";
     return false;
   }
 
 #if defined(ESP32)
-  WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
-  WiFi.disconnect(false, true);
-  delay(150);
+  // Preserve the already-running AP. eraseap=true removes the AP radio
+  // configuration on ESP32 even though the caller is only resetting STA
+  // association, leaving apRunning true but no longer beaconing.
+  WiFi.disconnect(false, false);
 #endif
 
-  LOG_WIFI_I("Connecting STA to SSID '%s' passLen=%u", staSsid.c_str(), (unsigned)staPass.length());
+  LOG_WIFI_I("Scheduling STA connection to SSID '%s' passLen=%u", staSsid.c_str(), (unsigned)staPass.length());
   WiFi.begin(staSsid.c_str(), staPass.c_str());
-
-  unsigned long start = millis();
-  wl_status_t lastStatusSeen = WiFi.status();
-  while (millis() - start < WIFI_CONNECT_TIMEOUT_MS) {
-    wl_status_t s = WiFi.status();
-    if (s != lastStatusSeen) {
-      lastStatusSeen = s;
-      LOG_WIFI_I("STA status: %s", wifiStatusCodeText(s).c_str());
-    }
-
-    if (s == WL_CONNECTED) {
-      staConnected = true;
-      lastWifiStatus = "STA connected";
-      wifiModeText = apRunning ? "STA-only/AP-only" : "STA";
-      LOG_WIFI_I("STA connected: SSID=%s IP=%s RSSI=%d", staSsid.c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
-      saveLastStaIp(WiFi.localIP().toString());
-
-      if (!ntpEnabled) {
-        ntpEnabled = true;
-        bool ntpSaveOk = savePersistentSettings();
-        LOG_TIME_I("STA connected: NTP automatically enabled and persistent save=%s",
-                   ntpSaveOk ? "ok" : "failed");
-      }
-      syncTimeFromNTP(true);
-      return true;
-    }
-
-    delay(250);
-    yield();
-  }
-
-  wl_status_t finalStatus = WiFi.status();
-  staConnected = false;
-  lastWifiStatus = "STA failed: " + wifiStatusCodeText(finalStatus);
-  LOG_WIFI_W("STA connect failed for SSID '%s'; finalStatus=%s; keeping AP fallback active", staSsid.c_str(), wifiStatusCodeText(finalStatus).c_str());
-  startFallbackAP();
-  wifiModeText = "AP fallback";
+  staInitialConnectPending = true;
+  staRecoveryActive = true;
+  staRecoveryAttempts = 1;
+  staRecoveryWindowStartedMs = millis();
+  staRecoveryDeadlineMs = staRecoveryWindowStartedMs + WIFI_CONNECT_TIMEOUT_MS;
+  staRecoveryNextRetryMs = 0;
+  lastWifiStatus = "STA connection pending";
+  wifiModeText = apRunning ? "STA/AP connection pending" : "STA connection pending";
+  // The result is reported by serviceWiFiRecovery(); returning false here
+  // means only that it is not connected yet, not that the request failed.
   return false;
 }
 
@@ -510,92 +520,205 @@ void setupWiFiFromSavedConfig() {
   loadWiFiConfig();
 
 #if defined(ESP32)
+  registerWifiEventDiagnostics();
   WiFi.persistent(false);
   WiFi.disconnect(true, true);
   WiFi.softAPdisconnect(true);
-  delay(150);
 #endif
 
   apRunning = false;
   staConnected = false;
+  staRecoveryActive = false;
+  staRecoveryAttempts = 0;
+  staRecoveryWindowStartedMs = 0;
+  staRecoveryNextRetryMs = 0;
+  staInitialConnectPending = false;
 
   if (!staRuntimeDisabled && staSsid.length() > 0) {
 #if defined(ESP32)
+    // A configured STA starts alone. The setup AP is a recovery network,
+    // not a permanent second radio workload.
     WiFi.mode(WIFI_STA);
-    delay(100);
 #endif
-    wifiModeText = "STA only";
-    lastWifiStatus = "Trying STA-only connection";
-    Serial.printf("[WIFI] Exclusive mode: STA-only, SSID=%s\n", staSsid.c_str());
+    apRunning = false;
+    wifiModeText = "STA connection pending";
+    lastWifiStatus = "Trying STA connection asynchronously";
+    Serial.printf("[WIFI] STA connection scheduled at boot, AP recovery is off, SSID=%s\n", staSsid.c_str());
 
     connectConfiguredSTA();
-
-    if (WiFi.status() == WL_CONNECTED) {
-      staConnected = true;
-      apRunning = false;
-      wifiModeText = "STA only";
-      lastWifiStatus = String("STA connected: ") + WiFi.localIP().toString();
-      Serial.printf("[WIFI] STA-only connected, IP=%s\n", WiFi.localIP().toString().c_str());
-      return;
-    }
-
-    Serial.println("[WIFI] STA-only failed; switching to AP-only fallback");
-#if defined(ESP32)
-    WiFi.disconnect(true, true);
-    delay(150);
-    WiFi.mode(WIFI_OFF);
-    delay(100);
-#endif
+    return;
   }
 
 #if defined(ESP32)
   WiFi.mode(WIFI_AP);
-  delay(100);
 #endif
   staConnected = false;
   apRunning = false;
-  startFallbackAP();
+  startFallbackAP(true);
   wifiModeText = "AP only";
   lastWifiStatus = String("AP-only mode: ") + WiFi.softAPIP().toString();
   Serial.printf("[WIFI] AP-only active, IP=%s\n", WiFi.softAPIP().toString().c_str());
 }
 
+void serviceWiFiRecovery() {
+#if defined(ESP32)
+  if (!wifiRuntimeEnabled || !staConfigured || staRuntimeDisabled) return;
+
+  unsigned long nowMs = millis();
+  if (staRecoveryActive) {
+    if (WiFi.status() == WL_CONNECTED) {
+      bool initialConnect = staInitialConnectPending;
+      staInitialConnectPending = false;
+      staRecoveryActive = false;
+      staRecoveryAttempts = 0;
+      staRecoveryWindowStartedMs = 0;
+      staRecoveryNextRetryMs = 0;
+      staConnected = true;
+      lastWifiStatus = String(initialConnect ? "STA connected: " : "STA reconnected: ") + WiFi.localIP().toString();
+      wifiModeText = apRunning ? "STA/AP" : "STA-only";
+      saveLastStaIp(WiFi.localIP().toString());
+      LOG_WIFI_I("STA connection succeeded: initial=%d IP=%s",
+                 initialConnect ? 1 : 0,
+                 WiFi.localIP().toString().c_str());
+      if (!ntpEnabled) {
+        ntpEnabled = true;
+        bool ntpSaveOk = savePersistentSettings();
+        LOG_TIME_I("STA connected: NTP automatically enabled and persistent save=%s",
+                   ntpSaveOk ? "ok" : "failed");
+      }
+      syncTimeFromNTP(true);
+      return;
+    }
+
+    if ((long)(nowMs - staRecoveryDeadlineMs) < 0) return;
+    staRecoveryActive = false;
+    staConnected = false;
+    const bool initialConnect = staInitialConnectPending;
+    staInitialConnectPending = false;
+    LOG_WIFI_W("STA %s attempt %u/%u timed out; status=%s",
+               initialConnect ? "initial" : "recovery",
+               (unsigned)staRecoveryAttempts,
+               (unsigned)STA_RECOVERY_MAX_ATTEMPTS,
+               wifiStatusCodeText(WiFi.status()).c_str());
+    if (staRecoveryAttempts >= STA_RECOVERY_MAX_ATTEMPTS &&
+        staRecoveryWindowStartedMs != 0 &&
+        (unsigned long)(nowMs - staRecoveryWindowStartedMs) <= STA_RECOVERY_WINDOW_MS) {
+      // The fifth failed attempt is the threshold. Start the recovery AP,
+      // preserve the STA configuration, and continue STA retries in AP+STA
+      // mode so the upstream connection can still recover later.
+      WiFi.disconnect(false, false);
+      if (!apRunning) startFallbackAP(false);
+      staRecoveryAttempts = 0;
+      staRecoveryWindowStartedMs = nowMs;
+      staRecoveryNextRetryMs = nowMs + STA_RECOVERY_RETRY_DELAY_MS;
+      wifiModeText = "AP fallback; STA retry pending";
+      lastWifiStatus = "STA unavailable after 5 attempts; AP fallback active";
+      LOG_WIFI_W("STA fallback AP started after %u attempts in 60 seconds: AP=%s; STA retry continues",
+                 (unsigned)STA_RECOVERY_MAX_ATTEMPTS,
+                 WiFi.softAPIP().toString().c_str());
+    } else {
+      // Reset only the STA association. The AP is not involved until the
+      // fifth failed attempt within the recovery window.
+      WiFi.disconnect(false, false);
+      staRecoveryNextRetryMs = nowMs + STA_RECOVERY_RETRY_DELAY_MS;
+      lastWifiStatus = "STA retry pending: attempt " + String(staRecoveryAttempts + 1) +
+                       "/" + String(STA_RECOVERY_MAX_ATTEMPTS);
+    }
+    return;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!staConnected) {
+      staConnected = true;
+      staRecoveryAttempts = 0;
+      staRecoveryWindowStartedMs = 0;
+      staRecoveryNextRetryMs = 0;
+      lastWifiStatus = String("STA connected: ") + WiFi.localIP().toString();
+    }
+    return;
+  }
+
+  staConnected = false;
+  if (staRecoveryNextRetryMs != 0 && (long)(nowMs - staRecoveryNextRetryMs) < 0) return;
+
+  if (staRecoveryWindowStartedMs == 0 ||
+      (unsigned long)(nowMs - staRecoveryWindowStartedMs) > STA_RECOVERY_WINDOW_MS) {
+    staRecoveryWindowStartedMs = nowMs;
+    staRecoveryAttempts = 0;
+  }
+
+  // The AP threshold is evaluated after the fifth attempt times out. If a
+  // loop delay pushed a retry beyond the window, start a fresh window.
+  if (staRecoveryAttempts >= STA_RECOVERY_MAX_ATTEMPTS) {
+    staRecoveryAttempts = 0;
+    staRecoveryWindowStartedMs = nowMs;
+  }
+
+  if (WiFi.getMode() != (apRunning ? WIFI_AP_STA : WIFI_STA)) {
+    WiFi.mode(apRunning ? WIFI_AP_STA : WIFI_STA);
+  }
+  WiFi.begin(staSsid.c_str(), staPass.c_str());
+  staRecoveryAttempts++;
+  staRecoveryActive = true;
+  staRecoveryDeadlineMs = nowMs + WIFI_CONNECT_TIMEOUT_MS;
+  staRecoveryNextRetryMs = 0;
+  LOG_WIFI_I("STA recovery attempt %u/%u started for SSID '%s'",
+             (unsigned)staRecoveryAttempts,
+             (unsigned)STA_RECOVERY_MAX_ATTEMPTS,
+             staSsid.c_str());
+#endif
+}
+
 void allocateNetworkServiceObjects() {
 #if defined(ESP8266)
-  if (bridgeMode == BRIDGE_MODE_WIFI_FULL) {
-    webServer = new ESP8266WebServer(HTTP_WEB_PORT);
-    alpacaServer = new ESP8266WebServer(ALPACA_PORT);
-    lx200ServerPtr = new WiFiServer(LX200_PORT);
-    stellariumServerPtr = new WiFiServer(STELLARIUM_PORT);
-  } else {
-    webServer = nullptr;
-    alpacaServer = nullptr;
-    lx200ServerPtr = nullptr;
-    stellariumServerPtr = nullptr;
-    telnetServerPtr = nullptr;
-  }
+  if (!webServer) webServer = new ESP8266WebServer(HTTP_WEB_PORT);
+  if (!alpacaServer) alpacaServer = new ESP8266WebServer(ALPACA_PORT);
+  if (!lx200ServerPtr) lx200ServerPtr = new WiFiServer(LX200_PORT);
+  if (!stellariumServerPtr) stellariumServerPtr = new WiFiServer(STELLARIUM_PORT);
 #else
-  if (bridgeMode == BRIDGE_MODE_WIFI_FULL) {
-    webServer = new WebServer(HTTP_WEB_PORT);
-    alpacaServer = new WebServer(ALPACA_PORT);
-    lx200ServerPtr = new WiFiServer(LX200_PORT);
-    stellariumServerPtr = new WiFiServer(STELLARIUM_PORT);
-  } else {
-    webServer = nullptr;
-    alpacaServer = nullptr;
-    lx200ServerPtr = nullptr;
-    stellariumServerPtr = nullptr;
-  }
+  if (!webServer) webServer = new AsyncWebCompatServer(HTTP_WEB_PORT);
+  if (!alpacaServer) alpacaServer = new AsyncWebCompatServer(ALPACA_PORT);
+  if (!lx200ServerPtr) lx200ServerPtr = new WiFiServer(LX200_PORT);
+  if (!stellariumServerPtr) stellariumServerPtr = new WiFiServer(STELLARIUM_PORT);
 #endif
 }
 
 void startFullNetworkListeners() {
-  Serial.println("[BOOT] starting UDP/LX200/Stellarium/Telnet listeners");
+  Serial.printf("[BOOT] starting UDP/LX200/Stellarium listeners; Telnet=%s\n",
+                telnetEnabled ? "enabled" : "disabled");
   discoveryUdp.begin(ALPACA_DISCOVERY_PORT);
   if (lx200ServerPtr) lx200Server().begin();
   if (stellariumServerPtr) stellariumServer().begin();
-  startTelnetConsoleServer("Full WiFi boot");
-  Serial.printf("[BOOT] TCP/UDP listeners started; Telnet console port %u\n", TELNET_PORT);
+  if (telnetEnabled) {
+    startTelnetConsoleServer("Full WiFi boot");
+    Serial.printf("[BOOT] TCP/UDP listeners started; Telnet console port %u\n", TELNET_PORT);
+  } else {
+    Serial.println("[BOOT] TCP/UDP listeners started; Telnet console disabled by saved setting");
+  }
+}
+
+void suspendNormalHttpServersForHttps() {
+  if (webServer) {
+#if defined(ESP32)
+    webServer->end();
+#else
+    webServer->stop();
+#endif
+  }
+  if (alpacaServer) {
+#if defined(ESP32)
+    alpacaServer->end();
+#else
+    alpacaServer->stop();
+#endif
+  }
+  LOG_WEB_I("Normal HTTP and Alpaca listeners suspended for GPS Sync HTTPS handshake");
+}
+
+void resumeNormalHttpServersAfterHttps() {
+  if (webServer) webServer->begin();
+  if (alpacaServer) alpacaServer->begin();
+  LOG_WEB_I("Normal HTTP and Alpaca listeners restored after GPS Sync HTTPS");
 }
 
 void startTinySetupServer() {
@@ -655,9 +778,9 @@ void handleLX200Server() {
     LOGD("LX200/SkySafari WiFi has %d byte(s) available", avail);
   }
 
-  for (uint8_t i = 0; i < 8 && processLX200Stream(lx200Client, LX_SRC_WIFI); i++) {
-    yield();
-  }
+  // Execute at most one complete command per pass. The parser has its own
+  // byte budget so a client flood cannot monopolize the main loop.
+  processLX200Stream(lx200Client, LX_SRC_WIFI);
 }
 
 void handleStellariumServer() {
@@ -698,7 +821,9 @@ void handleStellariumServer() {
     stellariumRxBuf[stellariumRxLen++] = (uint8_t)ch;
   }
 
-  while (stellariumRxLen >= 2) {
+  uint8_t packetBudget = 1;
+  while (packetBudget > 0 && stellariumRxLen >= 2) {
+    packetBudget--;
     uint16_t len = readLE16Network(stellariumRxBuf);
 
     if (len < 4 || len > sizeof(stellariumRxBuf)) {
@@ -737,6 +862,11 @@ void handleStellariumServer() {
 
 void startTelnetConsoleServer(const char* reason) {
 #if defined(ESP32)
+  if (!telnetEnabled) {
+    Serial.printf("[TELNET] console server not started; disabled by saved setting (%s)\n",
+                  reason ? reason : "no reason");
+    return;
+  }
   if (!telnetServerPtr) telnetServerPtr = new WiFiServer(TELNET_PORT);
   telnetServer().begin();
   Serial.printf("[TELNET] console server started on port %u (%s)\n", TELNET_PORT, reason ? reason : "no reason");
@@ -746,6 +876,7 @@ void startTelnetConsoleServer(const char* reason) {
 void serviceTelnetConsole() {
 #if defined(ESP32)
   if (!wifiRuntimeEnabled) return;
+  if (!telnetEnabled) return;
   if (!telnetServerPtr) return;
 
   if (!telnetClient || !telnetClient.connected()) {
@@ -792,7 +923,8 @@ void serviceTelnetConsole() {
     telnetDrawTasks(telnetOut);
   }
 
-  while (telnetClient.available()) {
+  uint8_t telnetByteBudget = 64;
+  while (telnetClient.available() && telnetByteBudget-- > 0) {
     uint8_t ch = (uint8_t)telnetClient.read();
 
     if (ch == 255) {
@@ -869,7 +1001,10 @@ void serviceTelnetConsole() {
       }
 
       if (telnetClient && telnetClient.connected()) telnetOut.print("> ");
-      continue;
+      // A command may produce a large response. Leave additional input in
+      // the socket for the next loop pass instead of executing a second
+      // command in the same pass.
+      return;
     }
 
     if (ch == 8 || ch == 127) {

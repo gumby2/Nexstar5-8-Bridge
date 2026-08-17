@@ -8,7 +8,7 @@ sketch = Path(
 header = sketch.with_name("bsc5_catalog_data.h")
 
 start_marker = (
-    "// Full BSC5 catalog is served on demand "
+    "// Full BSC5 catalog is streamed to the browser automatically after UI startup "
     "so the main web page stays small."
 )
 end_marker = "void handleBsc5DataPage()"

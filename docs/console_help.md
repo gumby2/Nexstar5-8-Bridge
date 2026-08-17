@@ -8,7 +8,7 @@ descriptions consistent when adding or renaming commands.
 - `status` — firmware, network, clients, heap, loop, polling, and mount state.
 - `health` — system-health counters and fault detail.
 - `current_state` / `pos` — cached coordinates and bridge state.
-- `mountpoll` — show or change the mount polling interval; `0` disables it.
+- `command_delay` — show or change the delay after a completed mount command; `0` disables the command stream.
 - `handshake` — show or change the bounded NexStar handshake timeout.
 - `drain` — explicitly display and remove bytes currently waiting on the mount UART.
 - `rawmount` — exercise handshake and fixed-length E/Z payload reads.
@@ -36,10 +36,16 @@ menu
 ```
 
 The GOTO commands use the same safety checks and asynchronous queue as the Web
-UI. The ANSI menu identifies browser-only catalog, time, NTP, and safety-form
-actions instead of duplicating those larger interfaces in Telnet.
+UI. The ANSI menu identifies browser-only time, NTP, and safety-form actions
+instead of duplicating those larger interfaces in Telnet. Entering the
+full-screen menu displays a warning because it uses additional heap and may
+affect stability.
 
 ## Operational invariants
+
+The BSC5 catalog remains a Web UI feature. The browser loads its 9,096 entries
+after the page settles and caches them by firmware version; Telnet does not
+duplicate the catalog help or menu entry.
 
 - The mount accepts one command at a time.
 - A new command must not be sent while a prior transaction is active.

@@ -1,22 +1,19 @@
-# NexStar Protocol Converter
+# Nexstar5/8-Bridge
 
 ESP32 firmware for bridging telescope-control clients to an original Celestron
 NexStar mount while preserving the mount's single-command protocol behavior.
 
-## Tested baseline
+## Release candidate
 
-The repository's latest integrated reference is v6.99. The latest hardware
-validation record is v7.03, built from the modular source currently held in the
-Downloads release directory; see `docs/release_v7.03.md`.
-
-The validated v7.03 source is now committed under
-`firmware/Nexstar_Protocol_Converter_v7.03`. The older development sketch is
-retained for comparison and rollback until the next integration pass.
+The current release candidate is `v1.0.0-rc2`. The canonical source remains in
+`firmware/Nexstar_Protocol_Converter_v7.03` for compatibility with the build
+tooling; the firmware identifies itself as Nexstar5/8-Bridge. See
+`docs/release_v1.0.0-rc2.md` for the hardware validation record.
 
 ## Target
 
 - Board: ESP32 Dev Module
-- ESP32 Arduino core: 3.3.10 target; v7.03 hardware validation used 3.3.11
+- ESP32 Arduino core: 3.3.11
 - FQBN: `esp32:esp32:esp32:PartitionScheme=huge_app`
 - Mount UART: RX GPIO 16, TX GPIO 17
 
@@ -25,29 +22,30 @@ retained for comparison and rollback until the next integration pass.
 Install Arduino CLI and the ESP32 core:
 
 ```bash
-arduino-cli core install esp32:esp32@3.3.10
+arduino-cli core install esp32:esp32@3.3.11
 ```
 
-Compile the development sketch:
+Regenerate the compressed Web UI asset, then compile:
 
 ```bash
-arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app firmware/Nexstar_Protocol_Converter
+python firmware/Nexstar_Protocol_Converter_v7.03/tools_generate_web_asset.py
+arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app firmware/Nexstar_Protocol_Converter_v7.03
 ```
 
 Upload:
 
 ```bash
-arduino-cli upload -p <PORT> --fqbn esp32:esp32:esp32:PartitionScheme=huge_app firmware/Nexstar_Protocol_Converter
+arduino-cli upload -p <PORT> --fqbn esp32:esp32:esp32:PartitionScheme=huge_app firmware/Nexstar_Protocol_Converter_v7.03
 ```
 
-For a validated release build, compile the matching versioned directory, for
-example `firmware/Nexstar_Protocol_Converter_v6.99`.
+For repeatable builds, use the versioned directory matching the release being
+tested. Do not overwrite a published release snapshot in place.
 
 ## Documentation map
 
 - `docs/architecture.md` - module ownership and runtime invariants.
 - `docs/diagrams.md` - rendered architecture, runtime, protocol-flow, and recovery diagrams.
-- `docs/release_v7.03.md` - v7.03 build, flash, and validation baseline.
+- `docs/release_v1.0.0-rc2.md` - release-candidate build, flash, and validation record.
 - `docs/compatibility_matrix.md` - current Web, Telnet, protocol-client, and stability coverage.
 - `docs/telnet_web_parity.md` - shared actions and browser-only behavior.
 - `docs/protocol.md` - mount transaction rules and recovery boundaries.
@@ -59,3 +57,5 @@ example `firmware/Nexstar_Protocol_Converter_v6.99`.
 - `docs/repository_layout.md` - source, release, tooling, and local-artifact policy.
 - `docs/testing.md` - software and hardware validation expectations.
 - `docs/console_help.md` - serial/Telnet command descriptions and diagnostics.
+- `docs/status_led.md` - D2 LED status patterns and meanings.
+- `docs/cleanup_audit.md` - documentation and repository follow-up items.

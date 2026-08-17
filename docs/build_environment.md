@@ -1,6 +1,6 @@
 # Build environment
 
-The primary build target is a classic ESP32 Dev Module using Arduino ESP32 core 3.3.10.
+The primary build target is a classic ESP32 Dev Module using Arduino ESP32 core 3.3.11.
 
 ## Host workflow
 
@@ -15,6 +15,7 @@ The primary build target is a classic ESP32 Dev Module using Arduino ESP32 core 
 Run from the repository root:
 
 ```sh
+python firmware/Nexstar_Protocol_Converter_v7.03/tools_generate_web_asset.py
 ./scripts/test.sh
 ./scripts/build.sh
 ./scripts/verify.sh

@@ -5,6 +5,7 @@
 #include "observer_time.h"
 #include "position_cache.h"
 #include "settings.h"
+#include "soft_alignment.h"
 #include "slew_controller.h"
 
 #include <math.h>
@@ -257,8 +258,10 @@ String lx200Az(double az) {
 
 String readLX200CommandFromStream(Stream &io, uint8_t source, String &buffer) {
   const char* srcName = lx200SourceName(source);
+  static const uint8_t LX200_MAX_BYTES_PER_SERVICE = 64;
+  uint8_t consumed = 0;
 
-  while (io.available()) {
+  while (io.available() && consumed++ < LX200_MAX_BYTES_PER_SERVICE) {
     char c = (char)io.read();
 
     if ((uint8_t)c == 0x06 && buffer.length() == 0) {
@@ -369,7 +372,7 @@ void handleLX200Command(const String &rawCmd, uint8_t source) {
     // LX200 distance-bars query. SkySafari uses this to decide whether the
     // Goto button should remain in Stop mode. Return distance bars only while
     // we are still physically waiting for the original NexStar final '@'.
-    // As soon as '@' has arrived, even if post-GOTO E/Z verification is still
+    // As soon as '@' has arrived, even if post-GOTO RA/Dec verification is still
     // pending, return a bare # so SkySafari exits Stop mode.
     bool lx200ReportsSlewing = lx200GotoUiIsActive() && gotoCompletionWatchIsActive();
     const char* reply = lx200ReportsSlewing ? "|#" : "#";
@@ -412,7 +415,8 @@ void handleLX200Command(const String &rawCmd, uint8_t source) {
 
   if (cmd == ":GR" || cmd == ":GD") {
     // Application position polling uses the cached mount-position API only.
-    // The real mount is refreshed by serviceMountPolling() on pollIntervalMs.
+    // The real mount is refreshed by serviceMountCommandStream() using the
+    // configured post-response command interval.
     // Do not perform E/Z serial transactions from SkySafari/Stellarium polling.
     double apiRa = 0.0;
     double apiDec = 0.0;
@@ -427,9 +431,10 @@ void handleLX200Command(const String &rawCmd, uint8_t source) {
                 srcName, (unsigned long)ageMs, ok ? 1 : 0);
     }
 
+    String reply = cmd == ":GR" ? lx200Ra(ok ? apiRa : 0.0) : lx200Dec(ok ? apiDec : 0.0);
+    LOG_SKY_D("LX200 %s poll RX: %s# -> TX: %s", srcName, cmd.c_str(), reply.c_str());
     lx200SuppressNextReplyLog = true;
-    if (cmd == ":GR") lx200Send(source, lx200Ra(ok ? apiRa : 0.0));
-    else lx200Send(source, lx200Dec(ok ? apiDec : 0.0));
+    lx200Send(source, reply);
     lx200SuppressNextReplyLog = false;
 
     return;
@@ -451,9 +456,10 @@ void handleLX200Command(const String &rawCmd, uint8_t source) {
                 srcName, (unsigned long)ageMs, ok ? 1 : 0);
     }
 
+    String reply = cmd == ":GA" ? lx200Alt(ok ? apiAlt : 0.0) : lx200Az(ok ? apiAz : 0.0);
+    LOG_SKY_D("LX200 %s poll RX: %s# -> TX: %s", srcName, cmd.c_str(), reply.c_str());
     lx200SuppressNextReplyLog = true;
-    if (cmd == ":GA") lx200Send(source, lx200Alt(ok ? apiAlt : 0.0));
-    else lx200Send(source, lx200Az(ok ? apiAz : 0.0));
+    lx200Send(source, reply);
     lx200SuppressNextReplyLog = false;
     return;
   }
@@ -601,7 +607,9 @@ void handleLX200Command(const String &rawCmd, uint8_t source) {
   }
 
   if (cmd == ":CM") {
-    lx200Send(source, "Coordinates matched.#");
+    String message;
+    bool ok = softAlignmentSyncPendingGoto(message);
+    lx200Send(source, ok ? "Coordinates matched.#" : (String("? ") + message + "#"));
     return;
   }
 

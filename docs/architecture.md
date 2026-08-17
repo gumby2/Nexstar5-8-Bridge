@@ -18,7 +18,7 @@ This firmware is in the middle of a modularization pass. The Arduino sketch stil
 
 `settings.h` / `settings.cpp`
 
-- Own runtime settings globals, default values, ESP32 Preferences/NVS persistence, non-ESP32 LittleFS settings persistence, Wi-Fi settings persistence, bridge mode, Bluetooth-lite settings, and saved polling/GOTO timeout values.
+- Own runtime settings globals, default values, ESP32 Preferences/NVS persistence, non-ESP32 LittleFS settings persistence, Wi-Fi settings persistence, Bluetooth-lite settings, and saved polling/GOTO timeout values. Startup mode is transient and is not persisted.
 - May be used by application and protocol modules as a shared support layer.
 
 `mount_transport.h` / `mount_transport.cpp`
@@ -36,12 +36,15 @@ This firmware is in the middle of a modularization pass. The Arduino sketch stil
 
 - Owns the shared LX200 parser/router used by both Wi-Fi SkySafari and Bluetooth SkySafari paths.
 - Converts LX200 polling, staging, GOTO, location/time, and nudge commands into cached position API calls, settings updates, queued GOTO requests, or NexStar protocol operations through application callbacks.
+- The session-only soft-alignment layer records bounded Alt/Az residuals from centered reference stars and applies its correction at the shared position/GOTO API boundary; it does not alter polling or NexStar command framing.
 - Does not own TCP or Bluetooth transport setup; those remain in the sketch.
 
 Bright Star Catalog data header
 
 - `bsc5_catalog_data.h` owns static catalog data exposed by web/UI code.
-- Catalog logic beyond static data remains in the sketch.
+- Catalog data is streamed from flash by `/bsc5_data`; the browser requests it
+  automatically after the Web UI settles and caches it by firmware version.
+- Catalog search, nearby-object selection, and catalog GOTO remain client-side.
 
 HTTPS credentials header
 
@@ -70,8 +73,9 @@ Dependencies should point downward through this stack. Circular dependencies are
 
 The firmware uses the Arduino single-threaded `setup()` and `loop()` model. Long work is split into state machines where possible so network clients remain responsive:
 
-- `setup()` initializes serial, filesystems/settings, Wi-Fi or Bluetooth mode, mount transport, web routes, Alpaca routes, TCP listeners, UDP discovery, and Telnet.
+- `setup()` initializes serial, filesystems/settings, mount transport, and the startup policy. It listens for Bluetooth for the configured BT Wait period (10-300 seconds, default 60), remains Bluetooth-only if a client connects, or transitions into the normal Full WiFi services when the window expires. GPIO27 grounded forces Bluetooth-only until reset.
 - `loop()` services mount polling, queued GOTO work, non-blocking GOTO completion, async read/slew requests, HTTP clients, Alpaca discovery, LX200 TCP, Stellarium TCP, Bluetooth LX200, Telnet, NTP, staged Alpaca time/location updates, and console input.
+- The classic ESP32 D2 LED is an event-driven status indicator: solid during the 60-second Bluetooth startup window or for an active client, off when idle/healthy, slow pulse for a mount fault, normal pulse for STA degradation, and fast pulse when both faults are present. It is not used as a continuous heartbeat.
 - Mount waits call `serviceNetworkDuringMountWait()` so selected network work can continue while the mount serial path waits for bytes.
 - GOTO completion handling consumes `@` and performs a bounded post-completion
   drain before normal E/Z polling resumes, preventing trailing mount bytes from

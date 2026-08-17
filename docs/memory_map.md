@@ -19,7 +19,7 @@ This document is conceptual. Exact sizes and section usage should be taken from 
 
 ## Persistent NVS
 
-On ESP32, Preferences/NVS stores persistent settings such as site/time/location-related values, polling intervals, Wi-Fi station credentials, AP configuration, bridge mode, ports, Telnet password, Bluetooth-lite options, and GOTO queue timeout.
+On ESP32, Preferences/NVS stores persistent settings such as site/time/location-related values, polling intervals, Wi-Fi station credentials, AP configuration, ports, Telnet password, Bluetooth-lite options, and GOTO queue timeout. Startup mode is not stored; every reset uses the Bluetooth discovery window unless GPIO27 is grounded.
 
 ## Persistent LittleFS
 

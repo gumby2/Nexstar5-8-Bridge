@@ -1,8 +1,8 @@
 # Web endpoint reference
 
-This is the operator-facing route inventory for the modular v7.03 Web UI. The
+This is the operator-facing route inventory for the v1.0.0-rc2 Web UI. The
 active versioned source remains the route source of truth; this document groups
-the routes by purpose. The committed v7.03 snapshot is the current validated
+the routes by purpose. The v1.0.0-rc2 candidate is the current validation
 route source; automated route-table generation remains a follow-up task.
 
 ## Pages and status
@@ -13,7 +13,7 @@ route source; automated route-table generation remains a follow-up task.
 | `/status` | JSON status used by the live UI and external checks. |
 | `/http_health` | Lightweight HTTP health page. |
 | `/btstatus` | Bluetooth status page/data. |
-| `/bsc5_data` | BSC5 catalog data endpoint. |
+| `/bsc5_data` | Flash-streamed BSC5 catalog endpoint. The Web UI requests it automatically after startup settles and caches the response per firmware version. |
 | `/status_text` | Human-readable status text. |
 | `/sys_text` | Human-readable system-health text. |
 | `/logs` | Current diagnostic log text. |
@@ -29,7 +29,7 @@ settings, start services, or initiate mount activity.
 | --- | --- |
 | `/setwifi`, `/clearwifi` | Save or clear Wi-Fi settings. |
 | `/setap` | Save access-point and service-port settings. |
-| `/setmode` | Change operating mode. |
+| `/setmode` | Retained only as a compatibility response; startup mode is no longer selectable or saved. |
 | `/reboot` | Reboot the Wi-Fi/device services. |
 | `/setbtpoll` | Change Bluetooth polling behavior. |
 | `/setup_action` | Run named Setup actions, including catalog/setup operations. |
@@ -56,6 +56,15 @@ settings, start services, or initiate mount activity.
 Mount actions still obey the single-command NexStar transaction lock. A Web
 request is not permission to bypass an active GOTO, poll position during a
 GOTO, or write directly to the mount UART.
+
+## Startup behavior
+
+The Web UI does not select a startup mode. After reset, the ESP32 starts
+Bluetooth SPP and listens for a SkySafari client for 60 seconds. A Bluetooth
+client keeps the device Bluetooth-only until the next reset. If no client
+connects, Bluetooth stops and the device enters the normal Full WiFi service
+mode without another reboot. Grounding GPIO27 forces Bluetooth-only startup
+and bypasses the 60-second timeout.
 
 ## HTTPS setup surface
 
@@ -90,3 +99,9 @@ and description routes are:
 
 The wildcard telescope suffixes are implemented in the firmware handler and
 are not reproduced as a finite list here.
+## Multipoint alignment
+
+Alignment is protocol-driven rather than exposed as a dedicated Web page. After
+a verified GOTO, LX200 `:CM#` or Alpaca `SyncToCoordinates` records a sync point.
+The session-only model uses celestial/telescope direction vectors, a three-point
+frame transform, and localized corrections from additional points.

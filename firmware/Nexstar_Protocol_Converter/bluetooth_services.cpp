@@ -118,8 +118,8 @@ void setupBluetoothService(bool skipStartup) {
     bluetoothRuntimeEnabled = true;
     Serial.printf("Bluetooth SPP name: %s\n", runtimeBtName().c_str());
 #if defined(ESP32)
-    coexPreferenceResult = (int)esp_coex_preference_set(ESP_COEX_PREFER_BT);
-    coexPreferenceText = "prefer_bt";
+    coexPreferenceResult = (int)esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
+    coexPreferenceText = "balanced";
     Serial.printf("[COEX] preference=%s result=%d version=%s\n",
                   coexPreferenceText.c_str(),
                   coexPreferenceResult,
@@ -137,11 +137,13 @@ void stopBluetoothService() {
 #if HAS_CLASSIC_BT
   if (bluetoothRuntimeEnabled) {
     SerialBT.disconnect();
-    delay(100);
     SerialBT.end();
-    delay(250);
   }
 #endif
+  // Keep the runtime state truthful even when the radio was already stopped.
+  // This is important during the one-way BT-wait to Full WiFi transition.
+  bluetoothRuntimeEnabled = false;
+  lx200BtClientConnected = false;
 }
 
 void handleBluetoothLX200() {
@@ -152,7 +154,7 @@ void handleBluetoothLX200() {
   if (nowConnected && !lx200BtClientConnected) {
     LOG_BT_I("Bluetooth LX200/SkySafari client connected");
     LOG_BT_D("Bluetooth SkySafari connected: idle background mount polling remains enabled; SkySafari polls use latest cache");
-    LOG_BT_I("Bluetooth client active; WiFi/Telnet will remain enabled unless wifi off is requested");
+    LOG_BT_I("Bluetooth client active; WiFi, HTTP, and Telnet remain disabled until reset");
     btClientConnectedAtMs = millis();
     btAutoWifiOffDone = false;
     lx200BtLastRxMs = 0;

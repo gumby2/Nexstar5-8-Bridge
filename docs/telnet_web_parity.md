@@ -34,7 +34,8 @@ larger client-side state:
 
 - Catalog search and object selection
 - Nearby-object selection and catalog GOTO
-- On-demand BSC5 catalog loading
+- Automatic BSC5 catalog loading after the Web UI settles; the browser caches the
+  catalog by firmware version.
 - Site/time forms and GPS Sync
 - NTP configuration
 - Safety limits and nudge-rate forms
@@ -47,5 +48,5 @@ pretending that they are available through a hidden or incomplete text form.
 
 Older UI builds stored `statusAdvanced=1` in browser local storage. If a newer
 build does not include an advanced-status container, that preference must not
-hide the basic Status panel. v7.03 forces the available basic panel visible in
+hide the basic Status panel. v1.0.0-rc2 forces the available basic panel visible in
 that case.

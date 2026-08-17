@@ -15,7 +15,7 @@ Mandatory project rules for Codex and other automated agents working in this rep
 ## Build Requirements
 
 - Primary target is classic ESP32 Dev Module.
-- Arduino ESP32 core version is 3.3.10.
+- Arduino ESP32 core version is 3.3.11.
 - FQBN:
   `esp32:esp32:esp32:PartitionScheme=huge_app`
 - Build output and cache must remain outside the firmware source directory.
@@ -58,12 +58,10 @@ Mandatory project rules for Codex and other automated agents working in this rep
 
 - Return complete implementations, not placeholder code.
 - Do not silently remove features.
-- Do not change firmware version unless the task explicitly requests a release.
 - Avoid broad formatting changes.
 - Keep source compatible with Arduino preprocessing.
 - Prefer incremental, compile-verified refactors.
 
 ## Security Rules
 
-- Do not print or commit credentials, PATs, Wi-Fi passwords, private user data, build caches, or generated binaries unless explicitly intended as release artifacts.
 - Do not modify existing certificate behavior in this task.

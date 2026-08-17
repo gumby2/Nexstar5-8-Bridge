@@ -39,6 +39,7 @@ constexpr uint16_t LOG_CAT_ALL =
 
 extern int LOG_LEVEL;
 extern uint16_t LOG_SUBSYSTEM_MASK;
+extern bool serialMirrorFullWifiLogsEnabled;
 extern bool logAlertActive;
 extern String logAlertText;
 extern unsigned long logAlertMs;

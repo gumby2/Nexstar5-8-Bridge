@@ -8,7 +8,7 @@
   #include <WiFiUdp.h>
 #else
   #include <WiFi.h>
-  #include <WebServer.h>
+  #include "async_web_compat.h"
   #include <WiFiUdp.h>
 #endif
 
@@ -17,9 +17,9 @@ extern ESP8266WebServer *webServer;
 extern ESP8266WebServer *alpacaServer;
 extern ESP8266WebServer *activeServer;
 #else
-extern WebServer *webServer;
-extern WebServer *alpacaServer;
-extern WebServer *activeServer;
+extern AsyncWebCompatServer *webServer;
+extern AsyncWebCompatServer *alpacaServer;
+extern thread_local AsyncWebCompatServer *activeServer;
 #endif
 #define server (*activeServer)
 
@@ -71,6 +71,11 @@ extern String wifiModeText;
 extern String lastWifiStatus;
 extern String startupModeSource;
 extern int startupModePinUsed;
+#if defined(ESP32)
+extern uint32_t staDisconnectEvents;
+extern uint8_t lastStaDisconnectReason;
+extern unsigned long lastStaDisconnectMs;
+#endif
 
 extern const uint16_t HTTP_WEB_PORT;
 extern const uint16_t ALPACA_DISCOVERY_PORT;
@@ -80,6 +85,8 @@ void serviceNetworkClients();
 void serviceNetworkDuringMountWait();
 void allocateNetworkServiceObjects();
 void startFullNetworkListeners();
+void suspendNormalHttpServersForHttps();
+void resumeNormalHttpServersAfterHttps();
 void startTinySetupServer();
 void startTelnetConsoleServer(const char* reason);
 void serviceTelnetConsole();
@@ -89,9 +96,10 @@ void scheduleApRestart(const String &reason);
 void runtimeWifiOff();
 void runtimeWifiOn();
 
-void startFallbackAP();
+void startFallbackAP(bool apOnly = false);
 bool connectConfiguredSTA();
 void setupWiFiFromSavedConfig();
+void serviceWiFiRecovery();
 bool parseIpAddress(const String &s, IPAddress &ip);
 String wifiStatusCodeText(wl_status_t st);
 const char* bridgeModeName();

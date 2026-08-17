@@ -5,10 +5,7 @@
 
 extern unsigned long lastMountPollMs;
 extern unsigned long lastComputedCoordMs;
-extern unsigned long lastPositionDemandMs;
-extern const unsigned long POSITION_DEMAND_ACTIVE_MS;
-
-extern bool backgroundPollingAutoDisabled;
+extern bool commandStreamEnabled;
 extern unsigned long lastPollSchedulerLatencyMs;
 extern unsigned long maxPollSchedulerLatencyMs;
 extern unsigned long nextMountPollDueMs;
@@ -51,15 +48,19 @@ void updateMountReportedRaDec(double raDeg, double decDeg, unsigned long nowMs =
 void updateMountReportedAltAz(double altDeg, double azDeg, unsigned long nowMs = 0);
 void primeGotoCompletionRaDec(double raDeg, double decDeg, unsigned long nowMs = 0);
 void invalidateCachesAfterGoto();
-void markMountPollTimestamp(unsigned long nowMs = 0);
+bool rebaselineMountPosition();
+void requestMountPositionRead(bool postGotoVerification = false, const char* reason = nullptr);
+bool mountPositionReadPending();
+void scheduleNextMountCommand(unsigned long completedMs = 0);
 
 void markPositionDemand(const char* reason = nullptr);
 bool positionDemandActive();
 unsigned long effectiveMountPollIntervalMs();
+void setCommandStreamEnabled(bool enabled);
 void resetMountPollScheduler();
 void resetMountPollFailures();
 
-void serviceMountPolling();
+void serviceMountCommandStream();
 void computeAltAzFromRaDec();
 void computeRaDecFromAltAz();
 void invalidateComputedAltAz();
